@@ -9,15 +9,15 @@
   "crons": [
     {
       "path": "/api/cron/ai",
-      "schedule": "* * * * *"
+      "schedule": "0 0 * * *"
     },
     {
       "path": "/api/cron/guidance",
-      "schedule": "* * * * *"
+      "schedule": "0 0 * * *"
     },
     {
       "path": "/api/cron/sla",
-      "schedule": "* * * * *"
+      "schedule": "0 0 * * *"
     }
   ]
 }
