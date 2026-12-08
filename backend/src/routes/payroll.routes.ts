@@ -1,0 +1,2822 @@
+import { Router, Response } from 'express';
+import { Role, NotificationType } from '@prisma/client';
+import { authenticateJWT, authorizeRoles, AuthRequest } from '../middlewares/auth.middleware';
+import { prisma } from '../db';
+import { DEFAULT_BUILDING_LOCATION } from '../config/building.config';
+import {
+  AttendanceRecord,
+  AttendancePunctualityStatus,
+  OvertimeRequest,
+  ReconcileRequest,
+  calculateDistanceMeters,
+  evaluateCheckInPunctuality,
+  calculateWorkHoursBreakdown,
+  AttendanceGpsSnapshot,
+  AttendanceAuditLog,
+  AttendanceVerificationStatus,
+  createAttendanceNonce,
+  consumeAttendanceNonce,
+  calculateOvertimePay,
+  calculateShiftSalaryVietnam,
+  getDayType,
+} from '../data/resifix_store';
+
+const IMAGE_DATA_URI = /^data:image\/(?:jpeg|png|webp);base64,[A-Za-z0-9+/]+={0,2}$/i;
+const SAFE_URL = /^https:\/\/[^\s$.?#].[^\s]*$/i;
+
+const validateAttendancePhoto = (photoUrl?: string | null): { valid: boolean; message?: string; detectedMime?: string; sizeBytes?: number } => {
+  if (!photoUrl || typeof photoUrl !== 'string' || !photoUrl.trim()) {
+    return { valid: false, message: 'Thiếu dữ liệu ảnh chụp hiện trường.' };
+  }
+  const clean = photoUrl.trim();
+  if (clean.startsWith('data:image/')) {
+    if (!IMAGE_DATA_URI.test(clean)) {
+      return { valid: false, message: 'Định dạng ảnh không hợp lệ. Chỉ chấp nhận ảnh JPEG, PNG hoặc WebP.' };
+    }
+    if (clean.length > 7_000_000) {
+      return { valid: false, message: 'Dung lượng ảnh vượt quá giới hạn tối đa cho phép (5MB).' };
+    }
+    const match = clean.match(/^data:(image\/(?:jpeg|png|webp));base64,/i);
+    const mime = match ? match[1] : 'image/jpeg';
+    const estimatedBytes = Math.round((clean.length - (clean.indexOf(',') + 1)) * 3 / 4);
+    return { valid: true, detectedMime: mime, sizeBytes: estimatedBytes };
+  }
+  if (SAFE_URL.test(clean)) {
+    return { valid: true, detectedMime: 'image/jpeg', sizeBytes: 0 };
+  }
+  return { valid: false, message: 'Đường dẫn ảnh không an toàn. Yêu cầu giao thức HTTPS hoặc data URI hợp lệ.' };
+};
+
+const getParamAsString = (param: string | string[] | undefined): string => {
+  if (Array.isArray(param)) return param[0] || '';
+  return String(param || '');
+};
+
+const timeToMinutes = (t: string): number => {
+  if (!t || typeof t !== 'string') return -1;
+  const parts = t.trim().split(':').map(Number);
+  if (parts.length !== 2 || isNaN(parts[0]) || isNaN(parts[1])) return -1;
+  const [h, m] = parts;
+  if (h < 0 || h > 23 || m < 0 || m > 59) return -1;
+  return h * 60 + m;
+};
+
+// ============================================================================
+// CÁC HÀM TIỆN ÍCH LƯU TRỮ VÀ GIẢI MÃ DỮ LIỆU ATTENDANCE VÀ OVERTIME QUA PRISMA
+// ============================================================================
+
+export function unpackAttendanceLog(log: any): AttendanceRecord {
+  let meta: any = {};
+  if (log.anomalyNotes && typeof log.anomalyNotes === 'string') {
+    const trimmed = log.anomalyNotes.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        meta = JSON.parse(trimmed);
+      } catch {
+        meta = { rawAnomaly: log.anomalyNotes };
+      }
+    } else {
+      meta = { rawAnomaly: log.anomalyNotes };
+    }
+  }
+
+  const workH = log.workHours !== null && log.workHours !== undefined ? Number(log.workHours) : null;
+  const regularH = meta.regularHours !== undefined ? meta.regularHours : workH;
+  const nightH = meta.nightHours !== undefined ? meta.nightHours : 0;
+  const billableH = meta.billableHours !== undefined ? meta.billableHours : workH;
+  const disputedH = meta.disputedHours !== undefined ? meta.disputedHours : (meta.verificationStatus === 'REJECTED' ? (workH || 0) : 0);
+
+  return {
+    id: log.id,
+    techId: log.technicianId,
+    techName: log.technicianName,
+    techPhone: meta.techPhone || null,
+    buildingBlock: meta.buildingBlock || 'Tòa S1',
+    date: log.date,
+    sessionIndex: log.sessionIndex,
+    shiftScheduled: log.shiftScheduled,
+    shiftStartTime: meta.shiftStartTime || (log.shiftScheduled ? log.shiftScheduled.split('-')[0]?.trim() : '07:00'),
+    shiftEndTime: meta.shiftEndTime || (log.shiftScheduled ? log.shiftScheduled.split('-')[1]?.trim() : '15:00'),
+    checkIn: log.checkIn instanceof Date ? log.checkIn.toISOString() : String(log.checkIn),
+    checkInPhotoUrl: meta.checkInPhotoUrl || null,
+    checkInGps: meta.checkInGps || null,
+    checkInNotes: meta.checkInNotes || null,
+    checkOut: log.checkOut ? (log.checkOut instanceof Date ? log.checkOut.toISOString() : String(log.checkOut)) : null,
+    checkOutPhotoUrl: meta.checkOutPhotoUrl || null,
+    checkOutGps: meta.checkOutGps || null,
+    checkOutNotes: meta.checkOutNotes || null,
+    workMinutes: log.workMinutes,
+    workHours: workH,
+    billableHours: billableH,
+    regularHours: regularH,
+    nightHours: nightH,
+    disputedHours: disputedH,
+    punctualityStatus: meta.punctualityStatus || 'ON_TIME',
+    lateMinutes: meta.lateMinutes || 0,
+    earlyMinutes: meta.earlyMinutes || 0,
+    verificationStatus: meta.verificationStatus || 'VERIFIED',
+    anomalyNotes: meta.rawAnomaly || meta.anomalyText || (typeof meta.anomalyNotes === 'string' ? meta.anomalyNotes : null),
+    explanationText: meta.explanationText || null,
+    photoMetadata: meta.photoMetadata || null,
+    reviewNote: meta.reviewNote || null,
+    reviewedBy: meta.reviewedBy || null,
+    reviewedAt: meta.reviewedAt || null,
+    auditLogs: meta.auditLogs || [],
+  };
+}
+
+function packAttendanceMetadata(record: any, baseAnomalyText?: string | null): string {
+  const payload = {
+    techPhone: record.techPhone || null,
+    buildingBlock: record.buildingBlock || 'Tòa S1',
+    shiftStartTime: record.shiftStartTime,
+    shiftEndTime: record.shiftEndTime,
+    checkInPhotoUrl: record.checkInPhotoUrl || null,
+    checkInGps: record.checkInGps || null,
+    checkInNotes: record.checkInNotes || null,
+    checkOutPhotoUrl: record.checkOutPhotoUrl || null,
+    checkOutGps: record.checkOutGps || null,
+    checkOutNotes: record.checkOutNotes || null,
+    photoMetadata: record.photoMetadata || null,
+    regularHours: record.regularHours,
+    nightHours: record.nightHours,
+    billableHours: record.billableHours,
+    disputedHours: record.disputedHours,
+    punctualityStatus: record.punctualityStatus,
+    lateMinutes: record.lateMinutes,
+    earlyMinutes: record.earlyMinutes,
+    verificationStatus: record.verificationStatus,
+    rawAnomaly: baseAnomalyText || record.anomalyNotes || null,
+    explanationText: record.explanationText || null,
+    reviewNote: record.reviewNote || null,
+    reviewedBy: record.reviewedBy || null,
+    reviewedAt: record.reviewedAt || null,
+    auditLogs: record.auditLogs || [],
+  };
+  return JSON.stringify(payload);
+}
+
+function formatOvertime(o: any): OvertimeRequest {
+  const reqH = o.requestedHours !== undefined && o.requestedHours !== null
+    ? Number(o.requestedHours)
+    : (o.hours !== undefined ? Number(o.hours) : 0);
+  const appH = o.approvedHours !== undefined && o.approvedHours !== null ? Number(o.approvedHours) : reqH;
+
+  return {
+    id: o.id,
+    techId: o.technicianId || o.techId,
+    techName: o.technician?.fullName || o.technicianName || o.techName || 'KTV',
+    date: o.date,
+    fromTime: o.fromTime,
+    toTime: o.toTime,
+    durationMinutes: o.durationMinutes,
+    hours: reqH,
+    reason: o.reason,
+    ticketId: o.ticketId || null,
+    status: o.status,
+    approvedHours: appH,
+    reviewNote: o.reviewNote || null,
+    reviewedBy: o.reviewedByName || (o.reviewedBy ? o.reviewedBy.fullName : null),
+    reviewedAt: o.reviewedAt ? new Date(o.reviewedAt).toISOString() : null,
+    createdAt: o.createdAt ? new Date(o.createdAt).toISOString() : new Date().toISOString(),
+  };
+}
+
+async function getPayrollConfig() {
+  try {
+    const setting = await prisma.systemSetting.findUnique({ where: { key: 'payroll_config' } });
+    if (setting?.value && typeof setting.value === 'object') {
+      return setting.value as any;
+    }
+  } catch (err) {
+    console.warn('[PAYROLL_CONFIG_READ_WARN]', err);
+  }
+  return {
+    baseSalaryDefault: 8000000,
+    hourlyRateDefault: 50000,
+    standardMonthlyHours: 160,
+    otMultiplierNormal: 1.5,
+    otMultiplierWeekend: 2.0,
+    otMultiplierHoliday: 3.0,
+    standardAllowance: 730000,
+    buildingLocation: {
+      buildingName: DEFAULT_BUILDING_LOCATION.buildingName,
+      buildingAddress: DEFAULT_BUILDING_LOCATION.buildingAddress,
+      latitude: DEFAULT_BUILDING_LOCATION.latitude,
+      longitude: DEFAULT_BUILDING_LOCATION.longitude,
+      allowedRadiusMeters: DEFAULT_BUILDING_LOCATION.allowedRadiusMeters,
+      isConfirmed: true,
+    },
+  };
+}
+
+async function isTechOnApprovedLeaveDb(techId: string, date: string): Promise<boolean> {
+  try {
+    const leave = await prisma.shiftScheduleRequest.findFirst({
+      where: {
+        techId,
+        type: 'LEAVE',
+        status: 'APPROVED',
+        date: { lte: date },
+        OR: [
+          { endDate: null, date },
+          { endDate: { gte: date } },
+        ],
+      },
+    });
+    return Boolean(leave);
+  } catch {
+    return false;
+  }
+}
+
+async function getReconcileRequests(): Promise<ReconcileRequest[]> {
+  try {
+    const setting = await prisma.systemSetting.findUnique({ where: { key: 'payroll_reconcile_requests' } });
+    if (setting?.value && Array.isArray(setting.value)) {
+      return setting.value as any;
+    }
+  } catch {}
+  return [];
+}
+
+async function saveReconcileRequests(reqs: ReconcileRequest[]): Promise<void> {
+  await prisma.systemSetting.upsert({
+    where: { key: 'payroll_reconcile_requests' },
+    create: { key: 'payroll_reconcile_requests', value: reqs as any },
+    update: { value: reqs as any },
+  });
+}
+
+export interface PayrollBonusHistoryItem {
+  bonusAmount: number;
+  note: string;
+  updatedById: string;
+  updatedByName: string;
+  updatedAt: string;
+}
+
+export interface PayrollBonusRecord {
+  techId: string;
+  month: string;
+  bonusAmount: number;
+  note: string;
+  updatedById: string;
+  updatedByName: string;
+  updatedAt: string;
+  history: PayrollBonusHistoryItem[];
+}
+
+export const PAYROLL_BONUSES_SETTING_KEY = 'payroll_bonuses';
+export const PAYROLL_ADJUSTMENTS_SETTING_KEY = 'payroll_adjustments';
+export const FIXED_MONTHLY_BASE_SALARY = 5000000; // 5.000.000 VNĐ / tháng
+export const FIXED_STANDARD_MONTHLY_HOURS = 180; // 180 giờ tiêu chuẩn / tháng
+export const FIXED_HOURLY_RATE = FIXED_MONTHLY_BASE_SALARY / FIXED_STANDARD_MONTHLY_HOURS; // ~27.777,78 VNĐ/giờ
+export const FIXED_OT_MULTIPLIER = 1.5; // Hệ số tăng ca 150% quy định cho đồ án ResiFix
+export const FIXED_OT_HOURLY_RATE = FIXED_HOURLY_RATE * FIXED_OT_MULTIPLIER; // ~41.666,67 VNĐ/giờ
+export const ON_SITE_RESPONSE_THRESHOLD_MINUTES = 15; // Ngưỡng đến hiện trường 15 phút
+
+export interface PayrollAdjustmentItem {
+  id: string;
+  month: string;
+  techId: string;
+  techName: string;
+  adjustmentType: 'REGULAR_HOURS' | 'OVERTIME_HOURS' | 'BONUS' | 'CORRECTION';
+  adjustmentTypeLabel: string;
+  deltaValue: number;
+  deltaAmount: number;
+  reason: string;
+  adjustedById: string;
+  adjustedByName: string;
+  adjustedAt: string;
+}
+
+export function getMonthLockDeadline(monthStr: string): Date {
+  const [yearStr, monthNumStr] = monthStr.split('-');
+  const year = parseInt(yearStr, 10);
+  const month = parseInt(monthNumStr, 10);
+  let nextYear = year;
+  let nextMonth = month + 1;
+  if (nextMonth > 12) {
+    nextMonth = 1;
+    nextYear += 1;
+  }
+  const nextMonthIso = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01T00:00:00+07:00`;
+  return new Date(nextMonthIso);
+}
+
+export function isMonthEligibleForLock(monthStr: string, now: Date = new Date()): boolean {
+  const deadline = getMonthLockDeadline(monthStr);
+  return now.getTime() >= deadline.getTime();
+}
+
+export async function checkAndEnsureMonthLockStatus(targetMonth: string): Promise<{ isLocked: boolean; lockRecord: any | null; lockDeadlineIso: string }> {
+  const deadline = getMonthLockDeadline(targetMonth);
+  const lockDeadlineIso = deadline.toISOString();
+  let lock = await prisma.monthlyPayrollLock.findUnique({ where: { month: targetMonth } });
+  if (lock) {
+    return { isLocked: true, lockRecord: lock, lockDeadlineIso };
+  }
+
+  // Tự động khóa sổ nếu kỳ lương đã kết thúc (now >= 00:00:00 ngày đầu tháng kế tiếp theo Asia/Ho_Chi_Minh)
+  const now = new Date();
+  if (now.getTime() >= deadline.getTime()) {
+    try {
+      lock = await prisma.monthlyPayrollLock.upsert({
+        where: { month: targetMonth },
+        create: {
+          month: targetMonth,
+          totalPayout: BigInt(0),
+          lockedById: null,
+          lockedByName: 'Hệ thống tự động (Scheduler)',
+          lockedAt: deadline,
+          auditNote: `Hệ thống tự động khóa sổ kỳ lương tháng ${targetMonth} theo quy chế (hết hạn lúc 00:00:00 ngày ${deadline.toLocaleDateString('vi-VN')}).`,
+        },
+        update: {},
+      });
+      console.log(`[PAYROLL_AUTO_LOCK] Đã tự động khóa sổ kỳ lương tháng ${targetMonth}`);
+      return { isLocked: true, lockRecord: lock, lockDeadlineIso };
+    } catch (err) {
+      console.warn(`[PAYROLL_AUTO_LOCK_WARN]`, err);
+    }
+  }
+
+  return { isLocked: false, lockRecord: null, lockDeadlineIso };
+}
+
+export async function getPayrollAdjustmentsMap(): Promise<Record<string, PayrollAdjustmentItem[]>> {
+  try {
+    const setting = await prisma.systemSetting.findUnique({ where: { key: PAYROLL_ADJUSTMENTS_SETTING_KEY } });
+    if (setting?.value && typeof setting.value === 'object' && !Array.isArray(setting.value)) {
+      return setting.value as unknown as Record<string, PayrollAdjustmentItem[]>;
+    }
+  } catch (err) {
+    console.warn('[PAYROLL_ADJUSTMENTS_READ_WARN]', err);
+  }
+  return {};
+}
+
+export async function savePayrollAdjustment(item: PayrollAdjustmentItem): Promise<void> {
+  const map = await getPayrollAdjustmentsMap();
+  const key = `${item.month}__${item.techId}`;
+  if (!Array.isArray(map[key])) map[key] = [];
+  map[key].unshift(item);
+  await prisma.systemSetting.upsert({
+    where: { key: PAYROLL_ADJUSTMENTS_SETTING_KEY },
+    create: { key: PAYROLL_ADJUSTMENTS_SETTING_KEY, value: map as any },
+    update: { value: map as any },
+  });
+}
+
+export async function getPayrollBonusesMap(): Promise<Record<string, PayrollBonusRecord>> {
+  try {
+    const setting = await prisma.systemSetting.findUnique({ where: { key: PAYROLL_BONUSES_SETTING_KEY } });
+    if (setting?.value && typeof setting.value === 'object' && !Array.isArray(setting.value)) {
+      return setting.value as unknown as Record<string, PayrollBonusRecord>;
+    }
+  } catch (err) {
+    console.warn('[PAYROLL_BONUSES_READ_WARN]', err);
+  }
+  return {};
+}
+
+async function savePayrollBonusRecord(record: PayrollBonusRecord): Promise<void> {
+  const map = await getPayrollBonusesMap();
+  const key = `${record.month}__${record.techId}`;
+  map[key] = record;
+  await prisma.systemSetting.upsert({
+    where: { key: PAYROLL_BONUSES_SETTING_KEY },
+    create: { key: PAYROLL_BONUSES_SETTING_KEY, value: map as any },
+    update: { value: map as any },
+  });
+}
+
+function getVietnamMinutesOfDay(isoOrDate: string | Date): number {
+  const d = isoOrDate instanceof Date ? isoOrDate : new Date(isoOrDate);
+  if (isNaN(d.getTime())) return -1;
+  const timeStr = d.toLocaleTimeString('en-GB', {
+    timeZone: 'Asia/Ho_Chi_Minh',
+    hour12: false,
+    hour: '2-digit',
+    minute: '2-digit',
+  });
+  return timeToMinutes(timeStr);
+}
+
+function parseShiftTimestamps(logDate: string, shiftStartStr: string, shiftEndStr: string) {
+  const [sH = 7, sM = 0] = shiftStartStr.split(':').map(Number);
+  const [eH = 15, eM = 0] = shiftEndStr.split(':').map(Number);
+  const startIso = `${logDate}T${String(sH).padStart(2, '0')}:${String(sM).padStart(2, '0')}:00+07:00`;
+  const scheduledStart = new Date(startIso);
+
+  // Nếu giờ kết thúc <= giờ bắt đầu (hoặc ca qua đêm), ca kết thúc vào ngày hôm sau
+  let scheduledEnd: Date;
+  if (eH * 60 + eM <= sH * 60 + sM) {
+    const nextDayObj = new Date(`${logDate}T12:00:00+07:00`);
+    nextDayObj.setDate(nextDayObj.getDate() + 1);
+    const nextDayStr = nextDayObj.toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
+    scheduledEnd = new Date(`${nextDayStr}T${String(eH).padStart(2, '0')}:${String(eM).padStart(2, '0')}:00+07:00`);
+  } else {
+    scheduledEnd = new Date(`${logDate}T${String(eH).padStart(2, '0')}:${String(eM).padStart(2, '0')}:00+07:00`);
+  }
+
+  return { scheduledStart, scheduledEnd };
+}
+
+function enrichAttendanceShiftTiming(log: AttendanceRecord) {
+  const shiftStartStr = log.shiftStartTime || (log.shiftScheduled ? log.shiftScheduled.split('-')[0]?.trim() : '07:00') || '07:00';
+  const shiftEndStr = log.shiftEndTime || (log.shiftScheduled ? log.shiftScheduled.split('-')[1]?.trim() : '15:00') || '15:00';
+  const logDate = log.date || (log.checkIn ? new Date(log.checkIn).toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }) : '2026-11-26');
+  
+  const { scheduledStart, scheduledEnd } = parseShiftTimestamps(logDate, shiftStartStr, shiftEndStr);
+
+  let earlyArrivalMinutes = 0;
+  let lateArrivalMinutes = log.lateMinutes || 0;
+  if (log.checkIn) {
+    const actualCheckIn = new Date(log.checkIn);
+    if (!isNaN(actualCheckIn.getTime()) && !isNaN(scheduledStart.getTime())) {
+      const diffIn = Math.round((actualCheckIn.getTime() - scheduledStart.getTime()) / 60000);
+      if (diffIn < -5) {
+        earlyArrivalMinutes = Math.abs(diffIn);
+        lateArrivalMinutes = 0;
+      } else if (diffIn > 15) {
+        lateArrivalMinutes = diffIn;
+        earlyArrivalMinutes = 0;
+      } else {
+        earlyArrivalMinutes = 0;
+        lateArrivalMinutes = 0;
+      }
+    }
+  }
+
+  let earlyLeaveMinutes = log.earlyMinutes || 0;
+  let lateCheckoutMinutes = 0;
+  if (log.checkOut) {
+    const actualCheckOut = new Date(log.checkOut);
+    if (!isNaN(actualCheckOut.getTime()) && !isNaN(scheduledEnd.getTime())) {
+      const diffOut = Math.round((actualCheckOut.getTime() - scheduledEnd.getTime()) / 60000);
+      if (diffOut < -15) {
+        earlyLeaveMinutes = Math.abs(diffOut);
+        lateCheckoutMinutes = 0;
+      } else if (diffOut > 15) {
+        lateCheckoutMinutes = diffOut;
+        earlyLeaveMinutes = 0;
+      } else {
+        earlyLeaveMinutes = 0;
+        lateCheckoutMinutes = 0;
+      }
+    }
+  }
+
+  const arrivalLabel =
+    lateArrivalMinutes > 0
+      ? `Đi trễ ${lateArrivalMinutes} phút`
+      : earlyArrivalMinutes > 0
+      ? `Đi sớm ${earlyArrivalMinutes} phút`
+      : 'Đúng giờ';
+
+  const departureLabel = !log.checkOut
+    ? 'Đang trong ca'
+    : earlyLeaveMinutes > 0
+    ? `Về sớm ${earlyLeaveMinutes} phút`
+    : lateCheckoutMinutes > 0
+    ? `Về muộn ${lateCheckoutMinutes} phút`
+    : 'Đúng giờ';
+
+  // Đánh giá GPS độc lập cho cả Vào ca (Check-in) và Kết thúc ca (Check-out)
+  const checkInDist = Number(log.checkInGps?.distanceMeters ?? (log.checkInGps as any)?.distanceToBuildingMeters ?? 0);
+  const checkInWithin = log.checkInGps ? (log.checkInGps.isWithinAllowedRadius !== false && checkInDist <= 300) : false;
+  const checkInAcc = log.checkInGps ? Number(log.checkInGps.accuracy ?? (log.checkInGps as any)?.accuracyMeters ?? 10) : 999;
+  const checkInGpsValid = Boolean(log.checkInGps && checkInWithin && checkInAcc <= 100);
+
+  const checkOutDist = Number(log.checkOutGps?.distanceMeters ?? (log.checkOutGps as any)?.distanceToBuildingMeters ?? 0);
+  const checkOutWithin = log.checkOutGps ? (log.checkOutGps.isWithinAllowedRadius !== false && checkOutDist <= 300) : false;
+  const checkOutAcc = log.checkOutGps ? Number(log.checkOutGps.accuracy ?? (log.checkOutGps as any)?.accuracyMeters ?? 10) : 999;
+  const checkOutGpsValid = log.checkOut ? Boolean(log.checkOutGps && checkOutWithin && checkOutAcc <= 100) : true;
+
+  const gpsValid = checkInGpsValid && checkOutGpsValid;
+  const gpsStatusLabel = !log.checkInGps
+    ? 'Thiếu dữ liệu GPS vào ca'
+    : !checkInWithin
+    ? `Vào ca ngoài bán kính (~${checkInDist}m)`
+    : checkInAcc > 100
+    ? `GPS vào ca sai số cao (±${checkInAcc}m)`
+    : log.checkOut && !log.checkOutGps
+    ? 'Thiếu dữ liệu GPS kết thúc ca'
+    : log.checkOut && !checkOutWithin
+    ? `Kết thúc ca ngoài bán kính (~${checkOutDist}m)`
+    : log.checkOut && checkOutAcc > 100
+    ? `GPS kết thúc ca sai số cao (±${checkOutAcc}m)`
+    : 'GPS hợp lệ';
+
+  const shiftStatus = !log.checkOut ? 'ON_DUTY' : 'COMPLETED';
+
+  // Giờ công hợp lệ: CHỈ công nhận khi ca đã kết thúc VÀ được VERIFIED hoặc APPROVED
+  const isApproved = log.verificationStatus === 'APPROVED';
+  const isVerified = log.verificationStatus === 'VERIFIED';
+  const validWorkHours = !log.checkOut
+    ? 0
+    : isApproved
+    ? Math.round(Number(log.billableHours ?? log.workHours ?? 0) * 100) / 100
+    : isVerified
+    ? Math.round(Number(log.workHours ?? 0) * 100) / 100
+    : 0;
+
+  const pendingReviewHours =
+    log.checkOut && (log.verificationStatus === 'PENDING_REVIEW' || log.verificationStatus === 'NEEDS_EXPLANATION')
+      ? Math.round(Number(log.workHours ?? 0) * 100) / 100
+      : 0;
+
+  let punctualityStatus: AttendancePunctualityStatus = 'ON_TIME';
+  if (lateArrivalMinutes > 0 && earlyLeaveMinutes > 0) {
+    punctualityStatus = 'LATE_AND_EARLY';
+  } else if (lateArrivalMinutes > 0) {
+    punctualityStatus = 'LATE';
+  } else if (earlyLeaveMinutes > 0) {
+    punctualityStatus = 'EARLY_LEAVE';
+  }
+
+  return {
+    earlyArrivalMinutes,
+    lateArrivalMinutes,
+    earlyLeaveMinutes,
+    lateCheckoutMinutes,
+    arrivalLabel,
+    departureLabel,
+    checkInGpsValid,
+    checkOutGpsValid,
+    checkInDist,
+    checkOutDist,
+    gpsValid,
+    gpsStatusLabel,
+    shiftStatus,
+    validWorkHours,
+    pendingReviewHours,
+    punctualityStatus,
+  };
+}
+
+export function calculateShiftRegularAndOt(log: AttendanceRecord, approvedOts: any[] = []): { regularHours: number; otHours: number } {
+  if (!log.checkIn || !log.checkOut || (log.verificationStatus !== 'VERIFIED' && log.verificationStatus !== 'APPROVED')) {
+    return { regularHours: 0, otHours: 0 };
+  }
+
+  const shiftStartStr = log.shiftStartTime || (log.shiftScheduled ? log.shiftScheduled.split('-')[0]?.trim() : '07:00') || '07:00';
+  const shiftEndStr = log.shiftEndTime || (log.shiftScheduled ? log.shiftScheduled.split('-')[1]?.trim() : '15:00') || '15:00';
+  const { scheduledStart, scheduledEnd } = parseShiftTimestamps(log.date, shiftStartStr, shiftEndStr);
+
+  const actualStart = new Date(log.checkIn);
+  const actualEnd = new Date(log.checkOut);
+
+  // 1. Giờ công thường: Giao nhau giữa thời gian làm việc thực tế và ca trực phân công
+  let regularHours = 0;
+  if (log.billableHours !== undefined && log.billableHours !== null) {
+    regularHours = Number(log.billableHours);
+  } else {
+    const regStart = Math.max(actualStart.getTime(), scheduledStart.getTime());
+    const regEnd = Math.min(actualEnd.getTime(), scheduledEnd.getTime());
+    let regularMinutes = 0;
+    if (regEnd > regStart) {
+      regularMinutes = Math.round((regEnd - regStart) / 60000);
+    }
+    regularHours = Math.round((regularMinutes / 60) * 100) / 100;
+  }
+
+  // 2. Giờ tăng ca: Giao nhau giữa thời gian làm việc thực tế và khung giờ tăng ca đã duyệt
+  let shiftOtHours = 0;
+  for (const ot of approvedOts) {
+    if (ot.date !== log.date) continue;
+    const fromTimeStr = ot.fromTime || '17:30';
+    const toTimeStr = ot.toTime || '19:30';
+    const { scheduledStart: otStart, scheduledEnd: otEnd } = parseShiftTimestamps(ot.date, fromTimeStr, toTimeStr);
+
+    const actOtStart = Math.max(actualStart.getTime(), otStart.getTime());
+    const actOtEnd = Math.min(actualEnd.getTime(), otEnd.getTime());
+    if (actOtEnd > actOtStart) {
+      const otMins = Math.round((actOtEnd - actOtStart) / 60000);
+      const computedOtH = Math.round((otMins / 60) * 100) / 100;
+      const maxAllowed = Number(ot.approvedHours ?? ot.requestedHours ?? 0);
+      shiftOtHours += Math.min(computedOtH, maxAllowed);
+    }
+  }
+
+  return { regularHours, otHours: Math.round(shiftOtHours * 100) / 100 };
+}
+
+export async function computeTechnicianMonthlyPerformance(
+  techId: string,
+  targetMonth: string,
+  monthLogs: AttendanceRecord[],
+  bonusRecord?: PayrollBonusRecord | null,
+  approvedOts: any[] = [],
+  adjustments: PayrollAdjustmentItem[] = []
+) {
+  const verifiedLogs = monthLogs.filter(
+    (a) => a.verificationStatus === 'VERIFIED' || a.verificationStatus === 'APPROVED'
+  );
+  const disputedLogs = monthLogs.filter(
+    (a) => a.verificationStatus === 'PENDING_REVIEW' || a.verificationStatus === 'NEEDS_EXPLANATION'
+  );
+  const unclosedLogs = monthLogs.filter((a) => !a.checkOut);
+
+  // Tính chi tiết giờ thường và giờ tăng ca hợp lệ từng ca
+  let validRegularHours = 0;
+  let validOtHours = 0;
+
+  for (const log of verifiedLogs) {
+    const shiftSplit = calculateShiftRegularAndOt(log, approvedOts);
+    validRegularHours += shiftSplit.regularHours;
+    validOtHours += shiftSplit.otHours;
+  }
+  validRegularHours = Math.round(validRegularHours * 100) / 100;
+  validOtHours = Math.round(validOtHours * 100) / 100;
+  const validWorkHours = Math.round((validRegularHours + validOtHours) * 100) / 100;
+
+  const workDaysCount = new Set(verifiedLogs.map((a) => a.date)).size;
+  const lateCheckInCount = monthLogs.filter(
+    (a) => a.punctualityStatus === 'LATE' || a.punctualityStatus === 'LATE_AND_EARLY' || (a.lateMinutes || 0) > 0
+  ).length;
+  const earlyLeaveCount = monthLogs.filter(
+    (a) => a.punctualityStatus === 'EARLY_LEAVE' || a.punctualityStatus === 'LATE_AND_EARLY' || (a.earlyMinutes || 0) > 0
+  ).length;
+
+  // Ngày nghỉ theo lịch được duyệt trong tháng
+  let scheduledLeaveDaysCount = 0;
+  try {
+    const approvedLeaves = await prisma.shiftScheduleRequest.findMany({
+      where: {
+        techId,
+        type: 'LEAVE',
+        status: 'APPROVED',
+        date: { startsWith: targetMonth },
+      },
+    });
+    scheduledLeaveDaysCount = approvedLeaves.length;
+  } catch {}
+
+  // Nhóm 2, 3, 4: Sự cố, Thời gian phản hồi hiện trường & Đánh giá cư dân trong tháng
+  const monthStart = new Date(`${targetMonth}-01T00:00:00.000+07:00`);
+  const [yearNum, monthNum] = targetMonth.split('-').map(Number);
+  const nextMonthStart =
+    !isNaN(yearNum) && !isNaN(monthNum)
+      ? new Date(yearNum, monthNum, 1, 0, 0, 0)
+      : new Date(Date.now() + 30 * 86400000);
+
+  let techTickets: any[] = [];
+  try {
+    techTickets = await prisma.incidentTicket.findMany({
+      where: {
+        assignedTechId: techId,
+        OR: [
+          { assignedAt: { gte: monthStart, lt: nextMonthStart } },
+          { assignedAt: null, createdAt: { gte: monthStart, lt: nextMonthStart } },
+        ],
+      },
+      select: {
+        id: true,
+        ticketCode: true,
+        title: true,
+        status: true,
+        finalPriority: true,
+        aiSuggestedPriority: true,
+        assignedAt: true,
+        acknowledgedAt: true,
+        completedAt: true,
+        ratingStars: true,
+        ratingComment: true,
+        createdAt: true,
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+  } catch (err) {
+    console.warn('[TECH_MONTHLY_TICKETS_WARN]', err);
+  }
+
+  const totalAssignedTickets = techTickets.length;
+  let highPriorityCount = 0;
+  let mediumPriorityCount = 0;
+  let lowPriorityCount = 0;
+  let completedTicketsCount = 0;
+
+  let onTimeArrivalCount = 0;
+  let lateArrivalCount = 0;
+  let totalLateArrivalMinutes = 0;
+  let pendingArrivalCount = 0;
+
+  const lateTicketsDetail: Array<{
+    ticketId: string;
+    ticketCode: string;
+    title: string;
+    priority: string;
+    assignedAt: string;
+    acknowledgedAt: string;
+    responseMinutes: number;
+    lateMinutes: number;
+  }> = [];
+
+  const monthTicketsDetail: Array<{
+    ticketId: string;
+    ticketCode: string;
+    title: string;
+    status: string;
+    priority: string;
+    assignedAt: string | null;
+    acknowledgedAt: string | null;
+    responseMinutes: number | null;
+    lateMinutes: number | null;
+    arrivalStatus: 'ON_TIME' | 'LATE' | 'MISSING_DATA';
+    ratingStars: number | null;
+  }> = [];
+
+  const ratingsList: Array<{
+    ticketCode: string;
+    title: string;
+    ratingStars: number;
+    ratingComment: string | null;
+    ratedAt: string | null;
+  }> = [];
+
+  for (const t of techTickets) {
+    const prio = String(t.finalPriority || t.aiSuggestedPriority || 'MEDIUM').toUpperCase();
+    if (prio === 'HIGH') highPriorityCount += 1;
+    else if (prio === 'LOW') lowPriorityCount += 1;
+    else mediumPriorityCount += 1;
+
+    if (t.status === 'COMPLETED' || t.status === 'CLOSED') {
+      completedTicketsCount += 1;
+    }
+
+    // Thời gian phản hồi = Thời gian check-in hiện trường (acknowledgedAt || startedAt) - Thời gian được phân công (assignedAt)
+    const assignedDate = t.assignedAt ? new Date(t.assignedAt) : null;
+    const arrivedDate = t.acknowledgedAt
+      ? new Date(t.acknowledgedAt)
+      : t.startedAt
+      ? new Date(t.startedAt)
+      : null;
+
+    let responseMinutes: number | null = null;
+    let lateMinutes: number | null = null;
+    let arrivalStatus: 'ON_TIME' | 'LATE' | 'MISSING_DATA' = 'MISSING_DATA';
+
+    if (
+      assignedDate &&
+      arrivedDate &&
+      !isNaN(assignedDate.getTime()) &&
+      !isNaN(arrivedDate.getTime()) &&
+      arrivedDate.getTime() >= assignedDate.getTime()
+    ) {
+      responseMinutes = Math.floor((arrivedDate.getTime() - assignedDate.getTime()) / 60000);
+      if (responseMinutes <= ON_SITE_RESPONSE_THRESHOLD_MINUTES) {
+        arrivalStatus = 'ON_TIME';
+        lateMinutes = 0;
+        onTimeArrivalCount += 1;
+      } else {
+        arrivalStatus = 'LATE';
+        lateMinutes = Math.max(0, responseMinutes - ON_SITE_RESPONSE_THRESHOLD_MINUTES);
+        lateArrivalCount += 1;
+        totalLateArrivalMinutes += lateMinutes;
+        lateTicketsDetail.push({
+          ticketId: t.id,
+          ticketCode: t.ticketCode,
+          title: t.title,
+          priority: prio,
+          assignedAt: assignedDate.toISOString(),
+          acknowledgedAt: arrivedDate.toISOString(),
+          responseMinutes,
+          lateMinutes,
+        });
+      }
+    } else {
+      pendingArrivalCount += 1;
+    }
+
+    monthTicketsDetail.push({
+      ticketId: t.id,
+      ticketCode: t.ticketCode,
+      title: t.title,
+      status: t.status,
+      priority: prio,
+      assignedAt: assignedDate ? assignedDate.toISOString() : null,
+      acknowledgedAt: arrivedDate ? arrivedDate.toISOString() : null,
+      responseMinutes,
+      lateMinutes,
+      arrivalStatus,
+      ratingStars: t.ratingStars ?? null,
+    });
+
+    if (typeof t.ratingStars === 'number' && t.ratingStars > 0) {
+      ratingsList.push({
+        ticketCode: t.ticketCode,
+        title: t.title,
+        ratingStars: t.ratingStars,
+        ratingComment: t.ratingComment || null,
+        ratedAt: t.completedAt ? new Date(t.completedAt).toISOString() : null,
+      });
+    }
+  }
+
+  const totalRatingsCount = ratingsList.length;
+  const averageRating =
+    totalRatingsCount > 0
+      ? Math.round((ratingsList.reduce((sum, r) => sum + r.ratingStars, 0) / totalRatingsCount) * 10) / 10
+      : null;
+
+  // CÔNG THỨC TÍNH TIỀN LƯƠNG CHÍNH THỨC CỦA RESIFIX:
+  // 1. Lương giờ thường = validRegularHours × (5.000.000 / 180) [không làm tròn đơn giá trước khi nhân]
+  // 2. Lương tăng ca = validOtHours × (5.000.000 × 1.5 / 180) [hệ số 150%]
+  // 3. Tiền thưởng BMB = bonusAmount do BMB xét duyệt
+  // 4. Chênh lệch điều chỉnh = tổng deltaAmount của các khoản điều chỉnh hợp lệ
+  // 5. Tổng lương = regularSalary + otSalary + bmbBonus + netAdjustmentAmount
+  const regularSalary = Math.round(validRegularHours * (FIXED_MONTHLY_BASE_SALARY / FIXED_STANDARD_MONTHLY_HOURS));
+  const otSalary = Math.round(validOtHours * ((FIXED_MONTHLY_BASE_SALARY * FIXED_OT_MULTIPLIER) / FIXED_STANDARD_MONTHLY_HOURS));
+  const bmbBonus = bonusRecord && typeof bonusRecord.bonusAmount === 'number' ? Math.max(0, Math.round(bonusRecord.bonusAmount)) : 0;
+  const netAdjustmentAmount = adjustments.reduce((sum, adj) => sum + Number(adj.deltaAmount || 0), 0);
+  const totalSalary = regularSalary + otSalary + bmbBonus + netAdjustmentAmount;
+
+  const disputedHours = Math.round(
+    disputedLogs.reduce((sum, a) => sum + Number(a.disputedHours || a.workHours || 0), 0) * 100
+  ) / 100;
+  const disputedPayEstimated = Math.round(disputedHours * FIXED_HOURLY_RATE);
+
+  return {
+    baseSalaryFixed: FIXED_MONTHLY_BASE_SALARY,
+    standardMonthlyHoursFixed: FIXED_STANDARD_MONTHLY_HOURS,
+    hourlyRateFixed: Math.round(FIXED_HOURLY_RATE * 100) / 100,
+    otHourlyRateFixed: Math.round(FIXED_OT_HOURLY_RATE * 100) / 100,
+    otMultiplierFixed: FIXED_OT_MULTIPLIER,
+    validRegularHours,
+    regularSalary,
+    validOtHours,
+    otSalary,
+    validWorkHours,
+    hourlySalary: regularSalary,
+    bmbBonus,
+    bmbBonusNote: bonusRecord?.note || '',
+    bmbBonusUpdatedBy: bonusRecord?.updatedByName || null,
+    bmbBonusUpdatedAt: bonusRecord?.updatedAt || null,
+    bmbBonusHistory: bonusRecord?.history || [],
+    adjustments,
+    netAdjustmentAmount,
+    totalSalary,
+    disputedHours,
+    disputedPayEstimated,
+    unclosedShiftsCount: unclosedLogs.length,
+    formulaDetail: `Lương thường: ${regularSalary.toLocaleString('vi-VN')}đ (${validRegularHours}h) + Tăng ca (150%): ${otSalary.toLocaleString('vi-VN')}đ (${validOtHours}h) + Thưởng BMB: ${bmbBonus.toLocaleString('vi-VN')}đ${netAdjustmentAmount !== 0 ? ` + Điều chỉnh: ${netAdjustmentAmount.toLocaleString('vi-VN')}đ` : ''} = ${totalSalary.toLocaleString('vi-VN')}đ`,
+    performance: {
+      workHoursGroup: {
+        validWorkHours,
+        validRegularHours,
+        validOtHours,
+        workDaysCount,
+        scheduledLeaveDaysCount,
+        lateCheckInCount,
+        earlyLeaveCount,
+        unclosedShiftsCount: unclosedLogs.length,
+        totalLogsCount: monthLogs.length,
+        verifiedShiftsCount: verifiedLogs.length,
+        disputedShiftsCount: disputedLogs.length,
+        disputedHours,
+      },
+      incidentsGroup: {
+        totalAssignedTickets,
+        highPriorityCount,
+        mediumPriorityCount,
+        lowPriorityCount,
+        completedTicketsCount,
+      },
+      responseTimeGroup: {
+        thresholdMinutes: ON_SITE_RESPONSE_THRESHOLD_MINUTES,
+        onTimeArrivalCount,
+        lateArrivalCount,
+        totalLateArrivalMinutes,
+        pendingArrivalCount,
+        lateTicketsDetail,
+      },
+      ratingsGroup: {
+        totalRatingsCount,
+        averageRating,
+        ratingsList,
+      },
+      monthTicketsDetail,
+    },
+  };
+}
+
+const router = Router();
+
+// ============================================================================
+// 0. BẢO MẬT: NONCE PHIÊN CHẤM CÔNG & TRUY CẬP ẢNH AN TOÀN (CHỐNG REPLAY & IDOR)
+// ============================================================================
+
+// GET /api/payroll/attendance-nonce - Khởi tạo phiên chấm công có nonce ngắn hạn (3 phút), chống replay attack
+router.get(
+  '/attendance-nonce',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const nonce = createAttendanceNonce(techId, 180);
+      res.status(200).json({
+        success: true,
+        nonce,
+        expiresInSeconds: 180,
+        serverTime: new Date().toISOString(),
+      });
+    } catch (error) {
+      console.error('Lỗi khi tạo nonce chấm công:', error);
+      res.status(500).json({ success: false, message: 'Không thể tạo phiên chấm công.' });
+    }
+  }
+);
+
+// GET /api/payroll/attendance/:id/photo - Truy cập ảnh chấm công có kiểm tra quyền sở hữu (chống IDOR)
+router.get(
+  '/attendance/:id/photo',
+  authenticateJWT,
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const attendanceId = getParamAsString(req.params.id);
+      const dbRecord = await prisma.attendanceLog.findUnique({
+        where: { id: attendanceId },
+      });
+
+      if (!dbRecord) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy ca chấm công này.' });
+        return;
+      }
+
+      const record = unpackAttendanceLog(dbRecord);
+
+      // Quyền truy cập: BMB hoặc chính KTV sở hữu bản ghi
+      const isOwner = req.user?.role === Role.TECHNICIAN && record.techId === req.user?.userId;
+      const isBmb = req.user?.role === Role.BMB;
+
+      if (!isBmb && !isOwner) {
+        res.status(403).json({
+          success: false,
+          message: 'Bạn không có quyền truy cập dữ liệu ảnh chấm công này.',
+        });
+        return;
+      }
+
+      res.status(200).json({
+        success: true,
+        attendanceId: record.id,
+        techName: record.techName,
+        date: record.date,
+        checkInPhotoUrl: record.checkInPhotoUrl,
+        checkOutPhotoUrl: record.checkOutPhotoUrl,
+        photoMetadata: record.photoMetadata,
+      });
+    } catch (error) {
+      console.error('Lỗi khi truy cập ảnh chấm công:', error);
+      res.status(500).json({ success: false, message: 'Lỗi máy chủ.' });
+    }
+  }
+);
+
+// GET /api/payroll/admin/building-location - BMB xem cấu hình tọa độ tòa nhà
+router.get(
+  '/admin/building-location',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (_req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const cfg = await getPayrollConfig();
+      res.status(200).json({
+        success: true,
+        buildingLocation: cfg.buildingLocation,
+      });
+    } catch (error) {
+      console.error('Lỗi khi tải cấu hình vị trí tòa nhà:', error);
+      res.status(500).json({ success: false, message: 'Không thể tải cấu hình vị trí.' });
+    }
+  }
+);
+
+// PUT /api/payroll/admin/building-location - BMB cấu hình & xác nhận tọa độ chuẩn tòa nhà
+router.put(
+  '/admin/building-location',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const { buildingName, buildingAddress, latitude, longitude, allowedRadiusMeters, note } = req.body || {};
+
+      if (typeof buildingName !== 'string' || buildingName.trim().length < 3) {
+        res.status(400).json({ success: false, message: 'Tên tòa nhà phải từ 3 ký tự trở lên.' });
+        return;
+      }
+      if (typeof buildingAddress !== 'string' || buildingAddress.trim().length < 5) {
+        res.status(400).json({ success: false, message: 'Địa chỉ tòa nhà phải từ 5 ký tự trở lên.' });
+        return;
+      }
+      if (typeof latitude !== 'number' || isNaN(latitude) || latitude < -90 || latitude > 90) {
+        res.status(400).json({ success: false, message: 'Vĩ độ GPS (latitude) không hợp lệ (-90 đến 90).' });
+        return;
+      }
+      if (typeof longitude !== 'number' || isNaN(longitude) || longitude < -180 || longitude > 180) {
+        res.status(400).json({ success: false, message: 'Kinh độ GPS (longitude) không hợp lệ (-180 đến 180).' });
+        return;
+      }
+      if (typeof allowedRadiusMeters !== 'number' || isNaN(allowedRadiusMeters) || allowedRadiusMeters < 50 || allowedRadiusMeters > 5000) {
+        res.status(400).json({ success: false, message: 'Bán kính chấm công hợp lệ phải từ 50m đến 5000m.' });
+        return;
+      }
+
+      const cfg = await getPayrollConfig();
+      const prevLocation = cfg.buildingLocation || {};
+      const { configAuditLogs: _ignored, ...prevConfigPure } = prevLocation;
+
+      const bmbId = req.user!.userId;
+      const bmbName = req.user!.fullName || 'BMB Admin';
+      const nowIso = new Date().toISOString();
+
+      if (!prevLocation.configAuditLogs) {
+        prevLocation.configAuditLogs = [];
+      }
+
+      prevLocation.configAuditLogs.push({
+        changedAt: nowIso,
+        changedById: bmbId,
+        changedByName: bmbName,
+        previousConfig: prevConfigPure,
+        newConfig: {
+          buildingName: buildingName.trim(),
+          buildingAddress: buildingAddress.trim(),
+          latitude,
+          longitude,
+          allowedRadiusMeters,
+          isConfirmed: true,
+        },
+        note: typeof note === 'string' ? note.trim() : 'BMB xác nhận cấu hình tọa độ tòa nhà',
+      });
+
+      prevLocation.buildingName = buildingName.trim();
+      prevLocation.buildingAddress = buildingAddress.trim();
+      prevLocation.latitude = latitude;
+      prevLocation.longitude = longitude;
+      prevLocation.allowedRadiusMeters = allowedRadiusMeters;
+      prevLocation.isConfirmed = true;
+      prevLocation.confirmedAt = nowIso;
+      prevLocation.confirmedById = bmbId;
+      prevLocation.confirmedByName = bmbName;
+
+      cfg.buildingLocation = prevLocation;
+
+      await prisma.systemSetting.upsert({
+        where: { key: 'payroll_config' },
+        create: { key: 'payroll_config', value: cfg as any },
+        update: { value: cfg as any },
+      });
+
+      console.log(`[AUDIT] BMB (${bmbName}) đã xác nhận cấu hình vị trí tòa nhà:`, cfg.buildingLocation);
+
+      res.status(200).json({
+        success: true,
+        message: 'Đã cập nhật và xác nhận tọa độ chính thức của tòa nhà thành công.',
+        buildingLocation: cfg.buildingLocation,
+      });
+    } catch (error) {
+      console.error('Lỗi khi cấu hình vị trí tòa nhà:', error);
+      res.status(500).json({ success: false, message: 'Không thể lưu cấu hình vị trí tòa nhà.' });
+    }
+  }
+);
+
+// ============================================================================
+// 1. KỸ THUẬT VIÊN: CHECK-IN / CHECK-OUT (GIỜ CHUẨN SERVER + GPS + ẢNH WATERMARK)
+// ============================================================================
+
+// POST /api/payroll/check-in
+router.post(
+  '/check-in',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const tech = await prisma.user.findUnique({
+        where: { id: techId },
+        select: { id: true, fullName: true, shiftName: true, buildingBlock: true },
+      });
+
+      if (!tech) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy kỹ thuật viên.' });
+        return;
+      }
+
+      // 1. LẤY THỜI GIAN CHÍNH THỨC TỪ SERVER (Asia/Ho_Chi_Minh)
+      const now = new Date();
+      const serverIsoTime = now.toISOString();
+      const todayDate = now.toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
+
+      // 2. Kiểm tra lịch nghỉ phép đã được phê duyệt hôm nay
+      const onLeave = await isTechOnApprovedLeaveDb(techId, todayDate);
+      if (onLeave) {
+        res.status(400).json({
+          success: false,
+          message: `Hôm nay (${todayDate}) bạn đang có lịch nghỉ phép đã được phê duyệt. Không thể thực hiện bắt đầu ca!`,
+        });
+        return;
+      }
+
+      // 3. Chống bắt đầu ca trùng (ca làm việc đang mở chưa kết thúc)
+      const activeSession = await prisma.attendanceLog.findFirst({
+        where: { technicianId: techId, checkOut: null },
+      });
+      if (activeSession) {
+        const unpackedActive = unpackAttendanceLog(activeSession);
+        res.status(400).json({
+          success: false,
+          message: `Bạn đang có ca làm việc chưa hoàn tất kết thúc ca (bắt đầu lúc ${new Date(activeSession.checkIn).toLocaleTimeString('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh' })} ngày ${activeSession.date}). Vui lòng kết thúc ca trước khi bắt đầu ca mới!`,
+          attendance: unpackedActive,
+        });
+        return;
+      }
+
+      // Đọc dữ liệu GPS & Ảnh từ Client gửi lên
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const { photoUrl, latitude, longitude, accuracy, notes, nonce } = body;
+
+      // Kiểm tra Nonce chống Replay Attack & Duplicate Request
+      if (typeof nonce === 'string' && nonce.trim()) {
+        const nonceCheck = consumeAttendanceNonce(nonce.trim(), techId);
+        if (!nonceCheck.valid) {
+          res.status(400).json({
+            success: false,
+            message: nonceCheck.reason || 'Mã phiên chấm công (nonce) không hợp lệ hoặc đã hết hạn.',
+          });
+          return;
+        }
+      }
+
+      const cfg = await getPayrollConfig();
+      const buildingLoc = cfg.buildingLocation || {
+        buildingName: DEFAULT_BUILDING_LOCATION.buildingName,
+        buildingAddress: DEFAULT_BUILDING_LOCATION.buildingAddress,
+        latitude: DEFAULT_BUILDING_LOCATION.latitude,
+        longitude: DEFAULT_BUILDING_LOCATION.longitude,
+        allowedRadiusMeters: DEFAULT_BUILDING_LOCATION.allowedRadiusMeters,
+        isConfirmed: true,
+      };
+
+      // 4. Kiểm tra vị trí GPS so với tọa độ tòa nhà
+      let checkInGps: AttendanceGpsSnapshot | null = null;
+      let isWithinRadius = false;
+      const hasGps = typeof latitude === 'number' && typeof longitude === 'number' && !isNaN(latitude) && !isNaN(longitude);
+
+      if (hasGps) {
+        const distMeters = calculateDistanceMeters(latitude, longitude, buildingLoc.latitude, buildingLoc.longitude);
+        isWithinRadius = distMeters <= buildingLoc.allowedRadiusMeters;
+        checkInGps = {
+          latitude,
+          longitude,
+          accuracyMeters: typeof accuracy === 'number' ? Math.round(accuracy) : null,
+          accuracy: typeof accuracy === 'number' ? Math.round(accuracy) : null,
+          distanceToBuildingMeters: distMeters,
+          distanceMeters: distMeters,
+          isWithinRadius,
+          isWithinAllowedRadius: isWithinRadius,
+          addressEstimate: isWithinRadius
+            ? `${buildingLoc.buildingName} (Ước tính cách ~${distMeters}m)`
+            : `Tọa độ ngoài phạm vi (Cách ${buildingLoc.buildingName} ~${distMeters}m)`,
+        };
+      }
+
+      // 5. Kiểm tra tính đúng giờ so với ca trực được giao
+      const punctuality = evaluateCheckInPunctuality(now, tech.shiftName);
+
+      // 6. Kiểm tra ảnh chụp trực tiếp
+      const hasPhoto = typeof photoUrl === 'string' && photoUrl.trim().length > 0;
+
+      // 7. Xác định trạng thái xác minh:
+      let verificationStatus: AttendanceVerificationStatus = 'VERIFIED';
+      const anomalyReasons: string[] = [];
+
+      if (!buildingLoc.isConfirmed) {
+        verificationStatus = 'PENDING_REVIEW';
+        anomalyReasons.push('Tọa độ tòa nhà chưa được BMB xác nhận chính thức. Ca trực đưa vào danh sách chờ BMB đối soát.');
+      }
+
+      if (!hasGps) {
+        verificationStatus = 'PENDING_REVIEW';
+        anomalyReasons.push('Không xác định được vị trí GPS khi check-in');
+      } else if (!isWithinRadius) {
+        verificationStatus = 'PENDING_REVIEW';
+        anomalyReasons.push(`Vị trí GPS ngoài phạm vi tòa nhà (${checkInGps?.distanceToBuildingMeters}m > ${buildingLoc.allowedRadiusMeters}m)`);
+      } else if (typeof accuracy === 'number' && accuracy > 100) {
+        anomalyReasons.push(`Độ chính xác GPS kém (±${Math.round(accuracy)}m > 100m), cần đối soát thực tế`);
+      }
+
+      const photoValidation = validateAttendancePhoto(photoUrl);
+      let photoMetadata: any = null;
+      if (!photoValidation.valid) {
+        verificationStatus = 'PENDING_REVIEW';
+        anomalyReasons.push(photoValidation.message || 'Ảnh chụp check-in không hợp lệ');
+      } else {
+        photoMetadata = {
+          originalPhotoUrl: photoUrl.trim(),
+          watermarkText: `ResiFix Attendance [${tech.fullName}] • ${serverIsoTime} • ${buildingLoc.buildingName}`,
+          verifiedLocationText: checkInGps ? `Tọa độ: ${checkInGps.latitude.toFixed(6)}, ${checkInGps.longitude.toFixed(6)} (~${checkInGps.distanceToBuildingMeters}m)` : 'Không có GPS',
+          serverTimestamp: serverIsoTime,
+          uploadedAt: serverIsoTime,
+          mimeType: photoValidation.detectedMime,
+          fileSizeBytes: photoValidation.sizeBytes,
+          storageRetentionPolicy: 'Lưu giữ 90 ngày đối soát công lương theo quy định ResiFix. Không dùng nhận diện sinh trắc học.',
+        };
+      }
+
+      if (punctuality.punctualityStatus === 'LATE') {
+        anomalyReasons.push(`Vào ca muộn ${punctuality.lateMinutes} phút so với ca ${tech.shiftName || 'tiêu chuẩn'}`);
+      }
+
+      const initialAuditLog: AttendanceAuditLog = {
+        action: verificationStatus === 'VERIFIED' ? 'AUTO_VERIFY' : 'SYSTEM_FLAG',
+        performedById: techId,
+        performedByName: tech.fullName,
+        performedAt: serverIsoTime,
+        note: verificationStatus === 'VERIFIED'
+          ? 'Hệ thống tự động xác nhận: Vị trí trong phạm vi tòa nhà & có ảnh check-in hợp lệ.'
+          : `Gắn cờ ngoại lệ: ${anomalyReasons.join('; ')}`,
+      };
+
+      const daySessionsCount = await prisma.attendanceLog.count({
+        where: { technicianId: techId, date: todayDate },
+      });
+      const sessionIndex = daySessionsCount + 1;
+
+      const recordData: any = {
+        id: `att-${Date.now()}-${sessionIndex}`,
+        techId,
+        techName: tech.fullName,
+        techPhone: req.user!.phone,
+        buildingBlock: tech.buildingBlock || 'Tòa S1',
+        date: todayDate,
+        sessionIndex,
+        shiftScheduled: tech.shiftName || '07:00 - 15:00',
+        checkIn: serverIsoTime,
+        checkInPhotoUrl: hasPhoto ? photoUrl.trim() : null,
+        checkInGps,
+        checkInNotes: typeof notes === 'string' ? notes.trim() : null,
+        photoMetadata,
+        checkOut: null,
+        workMinutes: null,
+        workHours: null,
+        billableHours: null,
+        regularHours: null,
+        nightHours: null,
+        disputedHours: null,
+        punctualityStatus: punctuality.punctualityStatus,
+        lateMinutes: punctuality.lateMinutes,
+        verificationStatus,
+        anomalyNotes: anomalyReasons.length > 0 ? anomalyReasons.join('; ') : null,
+        auditLogs: [initialAuditLog],
+      };
+
+      const serializedMetadata = packAttendanceMetadata(recordData, recordData.anomalyNotes);
+
+      const created = await prisma.attendanceLog.create({
+        data: {
+          id: recordData.id,
+          technicianId: techId,
+          technicianName: tech.fullName,
+          date: todayDate,
+          sessionIndex,
+          shiftScheduled: recordData.shiftScheduled,
+          checkIn: now,
+          anomalyNotes: serializedMetadata,
+        },
+      });
+
+      // Cập nhật trạng thái sẵn sàng trực isOnDuty = true trên User
+      await prisma.user.update({
+        where: { id: techId },
+        data: { isOnDuty: true },
+        select: { id: true },
+      });
+
+      console.log(`[ATTENDANCE] KTV ${tech.fullName} đã check-in ca ${sessionIndex} lúc ${serverIsoTime} [${verificationStatus} - ${punctuality.punctualityStatus}]`);
+
+      res.status(200).json({
+        success: true,
+        message: `Bắt đầu ca ${sessionIndex} thành công! (${punctuality.punctualityStatus === 'LATE' ? `Ghi nhận vào muộn ${punctuality.lateMinutes} phút` : 'Đúng giờ'})`,
+        attendance: unpackAttendanceLog(created),
+      });
+    } catch (error) {
+      console.error('Lỗi khi bắt đầu ca:', error);
+      res.status(500).json({ success: false, message: 'Lỗi máy chủ khi bắt đầu ca.' });
+    }
+  }
+);
+
+// POST /api/payroll/check-out
+router.post(
+  '/check-out',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const now = new Date();
+      const serverIsoTime = now.toISOString();
+
+      // Tìm ca trực đang mở gần nhất chưa check-out của KTV
+      const dbActive = await prisma.attendanceLog.findFirst({
+        where: { technicianId: techId, checkOut: null },
+        orderBy: { checkIn: 'desc' },
+      });
+
+      if (!dbActive) {
+        res.status(400).json({
+          success: false,
+          message: 'Không tìm thấy ca làm việc nào đang mở cần kết thúc ca.',
+        });
+        return;
+      }
+
+      const activeRecord = unpackAttendanceLog(dbActive);
+
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const { photoUrl, latitude, longitude, accuracy, notes, nonce } = body;
+
+      // Kiểm tra Nonce chống Replay Attack & Duplicate Request
+      if (typeof nonce === 'string' && nonce.trim()) {
+        const nonceCheck = consumeAttendanceNonce(nonce.trim(), techId);
+        if (!nonceCheck.valid) {
+          res.status(400).json({
+            success: false,
+            message: nonceCheck.reason || 'Mã phiên chấm công (nonce) không hợp lệ hoặc đã hết hạn.',
+          });
+          return;
+        }
+      }
+
+      const cfg = await getPayrollConfig();
+      const buildingLoc = cfg.buildingLocation || {
+        buildingName: DEFAULT_BUILDING_LOCATION.buildingName,
+        buildingAddress: DEFAULT_BUILDING_LOCATION.buildingAddress,
+        latitude: DEFAULT_BUILDING_LOCATION.latitude,
+        longitude: DEFAULT_BUILDING_LOCATION.longitude,
+        allowedRadiusMeters: DEFAULT_BUILDING_LOCATION.allowedRadiusMeters,
+        isConfirmed: true,
+      };
+
+      let checkOutGps: AttendanceGpsSnapshot | null = null;
+      let isWithinRadius = false;
+      const hasGps = typeof latitude === 'number' && typeof longitude === 'number' && !isNaN(latitude) && !isNaN(longitude);
+
+      if (hasGps) {
+        const distMeters = calculateDistanceMeters(latitude, longitude, buildingLoc.latitude, buildingLoc.longitude);
+        isWithinRadius = distMeters <= buildingLoc.allowedRadiusMeters;
+        checkOutGps = {
+          latitude,
+          longitude,
+          accuracyMeters: typeof accuracy === 'number' ? Math.round(accuracy) : null,
+          accuracy: typeof accuracy === 'number' ? Math.round(accuracy) : null,
+          distanceToBuildingMeters: distMeters,
+          distanceMeters: distMeters,
+          isWithinRadius,
+          isWithinAllowedRadius: isWithinRadius,
+          addressEstimate: isWithinRadius
+            ? `${buildingLoc.buildingName} (Ước tính cách ~${distMeters}m)`
+            : `Tọa độ ngoài phạm vi (Cách ${buildingLoc.buildingName} ~${distMeters}m)`,
+        };
+      }
+
+      const hasPhoto = typeof photoUrl === 'string' && photoUrl.trim().length > 0;
+      activeRecord.checkOut = serverIsoTime;
+      activeRecord.checkOutPhotoUrl = hasPhoto ? photoUrl.trim() : null;
+      activeRecord.checkOutGps = checkOutGps;
+      activeRecord.checkOutNotes = typeof notes === 'string' ? notes.trim() : null;
+
+      // Phân bổ thời gian thực tế chính xác
+      const breakdown = calculateWorkHoursBreakdown(new Date(activeRecord.checkIn), now);
+      activeRecord.workMinutes = breakdown.totalMinutes;
+      activeRecord.workHours = breakdown.totalHours;
+      activeRecord.regularHours = breakdown.regularHours;
+      activeRecord.nightHours = breakdown.nightHours;
+
+      const checkoutAnomalies: string[] = [];
+      if (!hasGps) {
+        checkoutAnomalies.push('Không có GPS khi check-out');
+      } else if (!isWithinRadius) {
+        checkoutAnomalies.push(`GPS check-out ngoài phạm vi (${checkOutGps?.distanceToBuildingMeters}m)`);
+      }
+
+      if (!hasPhoto) {
+        checkoutAnomalies.push('Thiếu ảnh chụp hiện trường check-out');
+      }
+
+      if (checkoutAnomalies.length > 0) {
+        activeRecord.verificationStatus = 'PENDING_REVIEW';
+        const existingNotes = activeRecord.anomalyNotes ? `${activeRecord.anomalyNotes}; ` : '';
+        activeRecord.anomalyNotes = `${existingNotes}${checkoutAnomalies.join('; ')}`;
+        activeRecord.billableHours = activeRecord.workHours;
+        activeRecord.disputedHours = activeRecord.workHours;
+      } else {
+        if (activeRecord.verificationStatus !== 'PENDING_REVIEW') {
+          activeRecord.verificationStatus = 'VERIFIED';
+          activeRecord.billableHours = activeRecord.workHours;
+          activeRecord.disputedHours = 0;
+        } else {
+          activeRecord.billableHours = activeRecord.workHours;
+          activeRecord.disputedHours = activeRecord.workHours;
+        }
+      }
+
+      if (!activeRecord.auditLogs) activeRecord.auditLogs = [];
+      activeRecord.auditLogs.push({
+        action: checkoutAnomalies.length > 0 ? 'SYSTEM_FLAG' : 'AUTO_VERIFY',
+        performedById: techId,
+        performedByName: activeRecord.techName,
+        performedAt: serverIsoTime,
+        note: `Check-out thành công. Tổng giờ: ${breakdown.totalHours}h (${breakdown.regularHours}h thường, ${breakdown.nightHours}h đêm).${checkoutAnomalies.length > 0 ? ` Ngoại lệ: ${checkoutAnomalies.join('; ')}` : ''}`,
+      });
+
+      const updatedSerializedMetadata = packAttendanceMetadata(activeRecord, activeRecord.anomalyNotes);
+
+      const updated = await prisma.attendanceLog.update({
+        where: { id: dbActive.id },
+        data: {
+          checkOut: now,
+          workMinutes: breakdown.totalMinutes,
+          workHours: breakdown.totalHours,
+          anomalyNotes: updatedSerializedMetadata,
+        },
+      });
+
+      console.log(`[ATTENDANCE] KTV ${activeRecord.techName} đã check-out lúc ${serverIsoTime}. Tổng thời gian: ${breakdown.totalHours}h (${activeRecord.verificationStatus})`);
+
+      res.status(200).json({
+        success: true,
+        message: `Kết thúc ca thành công! Tổng thời gian làm việc: ${breakdown.totalHours} giờ (${breakdown.regularHours} giờ làm ban ngày, ${breakdown.nightHours} giờ làm ban đêm).`,
+        attendance: unpackAttendanceLog(updated),
+      });
+    } catch (error) {
+      console.error('Lỗi khi kết thúc ca:', error);
+      res.status(500).json({ success: false, message: 'Lỗi máy chủ khi kết thúc ca.' });
+    }
+  }
+);
+
+// GET /api/payroll/my-attendance - KTV xem lịch sử chấm công của bản thân
+router.get(
+  '/my-attendance',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const logs = await prisma.attendanceLog.findMany({
+        where: { technicianId: techId },
+        orderBy: { checkIn: 'desc' },
+      });
+
+      res.status(200).json({ success: true, logs: logs.map(unpackAttendanceLog) });
+    } catch (error) {
+      console.error('Lỗi khi tải lịch sử chấm công:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi tải lịch sử chấm công.' });
+    }
+  }
+);
+
+// ============================================================================
+// 2. YÊU CẦU TĂNG CA (OVERTIME) - CHỐNG GIAN LẬN & CHỒNG LẤN KHUNG GIỜ
+// ============================================================================
+
+// POST /api/payroll/overtime - KTV gửi yêu cầu tăng ca
+router.post(
+  '/overtime',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const { fromTime, toTime, hours, reason, ticketId, date } = req.body || {};
+
+      let validFrom = typeof fromTime === 'string' ? fromTime.trim() : '';
+      let validTo = typeof toTime === 'string' ? toTime.trim() : '';
+      let durationMinutes = 0;
+      let finalHours = 0;
+
+      if (validFrom && validTo) {
+        const startM = timeToMinutes(validFrom);
+        const endM = timeToMinutes(validTo);
+        if (startM < 0 || endM < 0) {
+          res.status(400).json({ success: false, message: 'Định dạng khung giờ không hợp lệ (HH:mm).' });
+          return;
+        }
+        let diff = endM - startM;
+        if (diff <= 0) diff += 24 * 60;
+        durationMinutes = diff;
+        finalHours = Math.round((diff / 60) * 100) / 100;
+      } else {
+        const numHours = Number(hours);
+        if (isNaN(numHours) || numHours < 0.5 || numHours > 8) {
+          res.status(400).json({ success: false, message: 'Số giờ tăng ca phải từ 0.5 đến 8 giờ theo quy định.' });
+          return;
+        }
+        finalHours = numHours;
+        durationMinutes = Math.round(numHours * 60);
+        validFrom = '17:30';
+        const endM = 17 * 60 + 30 + durationMinutes;
+        validTo = `${String(Math.floor((endM / 60) % 24)).padStart(2, '0')}:${String(endM % 60).padStart(2, '0')}`;
+      }
+
+      if (finalHours < 0.5 || finalHours > 8) {
+        res.status(400).json({ success: false, message: 'Mỗi phiên tăng ca phải từ 0.5 đến 8 giờ.' });
+        return;
+      }
+
+      if (typeof reason !== 'string' || reason.trim().length < 5) {
+        res.status(400).json({ success: false, message: 'Vui lòng nêu rõ lý do tăng ca (tối thiểu 5 ký tự).' });
+        return;
+      }
+
+      const tech = await prisma.user.findUnique({
+        where: { id: techId },
+        select: { fullName: true },
+      });
+
+      const todayDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date)
+        ? date
+        : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
+
+      // Lấy danh sách OT trong ngày từ PostgreSQL
+      const existingOts = await prisma.overtimeRequest.findMany({
+        where: { technicianId: techId, date: todayDate, status: { not: 'REJECTED' } },
+      });
+
+      const startA = timeToMinutes(validFrom);
+      let endA = timeToMinutes(validTo);
+      if (endA <= startA) endA += 24 * 60;
+
+      for (const existing of existingOts) {
+        const startB = timeToMinutes(existing.fromTime || '17:30');
+        let endB = timeToMinutes(existing.toTime || '19:30');
+        if (endB <= startB) endB += 24 * 60;
+
+        if (startA < endB && endA > startB) {
+          res.status(409).json({
+            success: false,
+            message: `Khung giờ tăng ca (${validFrom} - ${validTo}) bị trùng hoặc chồng lấn với yêu cầu tăng ca khác (${existing.fromTime || '17:30'} - ${existing.toTime || '19:30'}) của bạn trong ngày ${todayDate}!`,
+          });
+          return;
+        }
+      }
+
+      const dayExistingHours = existingOts.reduce((sum, o) => sum + Number(o.requestedHours), 0);
+      if (dayExistingHours + finalHours > 8) {
+        res.status(400).json({
+          success: false,
+          message: `Tổng số giờ tăng ca trong ngày (${dayExistingHours + finalHours}h) vượt quá định mức tối đa cho phép (8h/ngày).`,
+        });
+        return;
+      }
+
+      const created = await prisma.overtimeRequest.create({
+        data: {
+          id: `ot-${Date.now()}`,
+          technicianId: techId,
+          technicianName: tech?.fullName || 'Kỹ thuật viên',
+          date: todayDate,
+          fromTime: validFrom,
+          toTime: validTo,
+          durationMinutes,
+          requestedHours: finalHours,
+          approvedHours: finalHours,
+          reason: reason.trim(),
+          ticketId: ticketId ? String(ticketId).trim() : null,
+          status: 'PENDING',
+        },
+      });
+
+      console.log(`[OVERTIME] KTV ${created.technicianName} gửi yêu cầu OT: ${validFrom}-${validTo} (${finalHours}h) - Lý do: ${reason}`);
+
+      res.status(201).json({
+        success: true,
+        message: 'Yêu cầu tăng ca đã được gửi tới Ban Quản Lý (BMB) để phê duyệt.',
+        overtime: formatOvertime(created),
+      });
+    } catch (error) {
+      console.error('Lỗi khi gửi yêu cầu tăng ca:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi gửi yêu cầu tăng ca.' });
+    }
+  }
+);
+
+// GET /api/payroll/my-overtime - KTV xem danh sách yêu cầu tăng ca của mình
+router.get(
+  '/my-overtime',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const ots = await prisma.overtimeRequest.findMany({
+        where: { technicianId: techId },
+        orderBy: { createdAt: 'desc' },
+      });
+
+      res.status(200).json({ success: true, overtimes: ots.map(formatOvertime) });
+    } catch (error) {
+      console.error('Lỗi khi tải danh sách tăng ca:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi tải danh sách tăng ca.' });
+    }
+  }
+);
+
+// PATCH /api/payroll/my-overtime/:id/cancel - KTV hủy yêu cầu tăng ca khi chưa được duyệt (status === 'PENDING')
+router.patch(
+  '/my-overtime/:id/cancel',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const otId = getParamAsString(req.params.id);
+
+      const target = await prisma.overtimeRequest.findUnique({
+        where: { id: otId },
+      });
+      if (!target) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy yêu cầu tăng ca.' });
+        return;
+      }
+      if (target.technicianId !== techId) {
+        res.status(403).json({ success: false, message: 'Bạn không có quyền thao tác trên yêu cầu tăng ca này.' });
+        return;
+      }
+      if (target.status !== 'PENDING') {
+        res.status(400).json({
+          success: false,
+          message: `Không thể hủy yêu cầu đã được xử lý (Trạng thái hiện tại: ${target.status}).`,
+        });
+        return;
+      }
+
+      const updated = await prisma.overtimeRequest.update({
+        where: { id: otId },
+        data: {
+          status: 'CANCELLED',
+          reviewNote: 'Kỹ thuật viên đã tự hủy yêu cầu tăng ca này.',
+        },
+      });
+
+      console.log(`[OVERTIME] KTV (${req.user?.fullName}) đã HỦY yêu cầu tăng ca ${otId}`);
+
+      res.status(200).json({
+        success: true,
+        message: 'Đã hủy yêu cầu tăng ca thành công.',
+        overtime: formatOvertime(updated),
+      });
+    } catch (error) {
+      console.error('Lỗi khi hủy yêu cầu tăng ca:', error);
+      res.status(500).json({ success: false, message: 'Không thể hủy yêu cầu tăng ca.' });
+    }
+  }
+);
+
+// ============================================================================
+// 3. TÍNH LƯƠNG & PHIẾU LƯƠNG CỦA KỸ THUẬT VIÊN (LƯƠNG CƠ BẢN 5.000.000 VNĐ / 180 GIỜ + THƯỞNG BMB)
+// ============================================================================
+
+// GET /api/payroll/my-salary - KTV xem phiếu lương & thống kê hiệu suất cá nhân minh bạch
+router.get(
+  '/my-salary',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const targetMonth = typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month)
+        ? req.query.month
+        : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).slice(0, 7);
+
+      // Các ca chấm công trong tháng từ PostgreSQL
+      const dbLogs = await prisma.attendanceLog.findMany({
+        where: { technicianId: techId, date: { startsWith: targetMonth } },
+        orderBy: { checkIn: 'desc' },
+      });
+      const monthLogs = dbLogs.map(unpackAttendanceLog);
+
+      // Tăng ca đã phê duyệt trong tháng
+      const dbOts = await prisma.overtimeRequest.findMany({
+        where: { technicianId: techId, status: 'APPROVED', date: { startsWith: targetMonth } },
+      });
+      const approvedOts = dbOts.map(formatOvertime);
+
+      const bonusesMap = await getPayrollBonusesMap();
+      const bonusRecord = bonusesMap[`${targetMonth}__${techId}`] || null;
+
+      const adjustmentsMap = await getPayrollAdjustmentsMap();
+      const techAdjustments = adjustmentsMap[`${targetMonth}__${techId}`] || [];
+
+      const perfAndPay = await computeTechnicianMonthlyPerformance(
+        techId,
+        targetMonth,
+        monthLogs,
+        bonusRecord,
+        approvedOts,
+        techAdjustments
+      );
+
+      const { isLocked, lockRecord, lockDeadlineIso } = await checkAndEnsureMonthLockStatus(targetMonth);
+
+      res.status(200).json({
+        success: true,
+        payroll: {
+          month: targetMonth,
+          baseSalary: perfAndPay.baseSalaryFixed,
+          standardMonthlyHours: perfAndPay.standardMonthlyHoursFixed,
+          hourlyRate: perfAndPay.hourlyRateFixed,
+          otHourlyRate: perfAndPay.otHourlyRateFixed,
+          otMultiplier: perfAndPay.otMultiplierFixed,
+          validWorkHours: perfAndPay.validWorkHours,
+          regularHours: perfAndPay.validRegularHours,
+          regularPay: perfAndPay.regularSalary,
+          hourlySalary: perfAndPay.regularSalary,
+          validOtHours: perfAndPay.validOtHours,
+          otPay: perfAndPay.otSalary,
+          bmbBonus: perfAndPay.bmbBonus,
+          bmbBonusNote: perfAndPay.bmbBonusNote,
+          bmbBonusUpdatedBy: perfAndPay.bmbBonusUpdatedBy,
+          bmbBonusUpdatedAt: perfAndPay.bmbBonusUpdatedAt,
+          bmbBonusHistory: perfAndPay.bmbBonusHistory,
+          adjustments: techAdjustments,
+          netAdjustmentAmount: perfAndPay.netAdjustmentAmount,
+          nightHours: 0,
+          nightPay: 0,
+          approvedOtHours: perfAndPay.validOtHours,
+          standardAllowance: 0,
+          disputedHours: perfAndPay.disputedHours,
+          disputedPayEstimated: perfAndPay.disputedPayEstimated,
+          deductions: 0,
+          totalSalary: perfAndPay.totalSalary,
+          isLocked,
+          lockRecord,
+          lockDeadlineIso,
+          formulaDetail: perfAndPay.formulaDetail,
+          overtimeDetails: approvedOts,
+          attendanceLogsCount: monthLogs.length,
+          verifiedShiftsCount: perfAndPay.performance.workHoursGroup.verifiedShiftsCount,
+          disputedShiftsCount: perfAndPay.performance.workHoursGroup.disputedShiftsCount,
+          performance: perfAndPay.performance,
+        },
+      });
+    } catch (error) {
+      console.error('Lỗi khi tải phiếu lương:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi tải phiếu lương.' });
+    }
+  }
+);
+
+// POST /api/payroll/my-attendance/:id/explain - KTV gửi giải trình cho ca ngoại lệ
+router.post(
+  '/my-attendance/:id/explain',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const attendanceId = getParamAsString(req.params.id);
+      const { explanationText } = req.body || {};
+
+      if (typeof explanationText !== 'string' || !explanationText.trim()) {
+        res.status(400).json({ success: false, message: 'Vui lòng nhập nội dung giải trình.' });
+        return;
+      }
+
+      const dbLog = await prisma.attendanceLog.findFirst({
+        where: { id: attendanceId, technicianId: req.user!.userId },
+      });
+
+      if (!dbLog) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy ca chấm công của bạn.' });
+        return;
+      }
+
+      const record = unpackAttendanceLog(dbLog);
+      const nowIso = new Date().toISOString();
+      record.explanationText = explanationText.trim();
+      record.verificationStatus = 'PENDING_REVIEW';
+
+      if (!record.auditLogs) record.auditLogs = [];
+      record.auditLogs.push({
+        action: 'TECH_EXPLAIN',
+        performedById: req.user!.userId,
+        performedByName: req.user!.fullName,
+        performedAt: nowIso,
+        note: `KTV giải trình: ${explanationText.trim()}`,
+      });
+
+      const updatedSerialized = packAttendanceMetadata(record, record.anomalyNotes);
+
+      const updated = await prisma.attendanceLog.update({
+        where: { id: dbLog.id },
+        data: { anomalyNotes: updatedSerialized },
+      });
+
+      console.log(`[ATTENDANCE_EXPLAIN] KTV ${req.user!.fullName} đã gửi giải trình cho ca ${record.id}`);
+
+      res.status(200).json({
+        success: true,
+        message: 'Đã gửi giải trình thành công. Vui lòng chờ Ban quản lý xét duyệt!',
+        attendance: unpackAttendanceLog(updated),
+      });
+    } catch (error) {
+      console.error('Lỗi gửi giải trình chấm công:', error);
+      res.status(500).json({ success: false, message: 'Lỗi máy chủ khi gửi giải trình.' });
+    }
+  }
+);
+
+// POST /api/payroll/my-reconcile - KTV gửi yêu cầu đối soát / khiếu nại lương
+router.post(
+  '/my-reconcile',
+  authenticateJWT,
+  authorizeRoles(Role.TECHNICIAN),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const techId = req.user!.userId;
+      const { month, note } = req.body || {};
+      if (typeof note !== 'string' || note.trim().length < 5) {
+        res.status(400).json({ success: false, message: 'Vui lòng nhập nội dung đối soát (tối thiểu 5 ký tự).' });
+        return;
+      }
+
+      const tech = await prisma.user.findUnique({ where: { id: techId }, select: { fullName: true } });
+      const recs = await getReconcileRequests();
+
+      const rec: ReconcileRequest = {
+        id: `rec-${Date.now()}`,
+        techId,
+        techName: tech?.fullName || 'KTV',
+        month: month || new Date().toISOString().slice(0, 7),
+        note: note.trim(),
+        status: 'PENDING',
+        createdAt: new Date().toISOString(),
+      };
+
+      recs.push(rec);
+      await saveReconcileRequests(recs);
+
+      console.log(`[AUDIT] KTV ${rec.techName} gửi yêu cầu đối soát lương tháng ${rec.month}: ${rec.note}`);
+
+      res.status(201).json({
+        success: true,
+        message: 'Đã gửi yêu cầu đối soát tới Ban Quản Lý (BMB).',
+        reconcile: rec,
+      });
+    } catch (error) {
+      console.error('Lỗi khi gửi đối soát:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi gửi đối soát.' });
+    }
+  }
+);
+
+// ============================================================================
+// 4. BMB ADMIN: QUẢN LÝ CHẤM CÔNG, DUYỆT NGOẠI LỆ, BẢNG LƯƠNG & KHÓA SỔ
+// ============================================================================
+
+// GET /api/payroll/admin/attendance - BMB quản lý toàn bộ chấm công, lọc linh hoạt, GPS + Ảnh
+router.get(
+  '/admin/attendance',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const { date, month, techId, buildingBlock, status } = req.query as Record<string, string>;
+
+      const where: any = {
+        technician: { isActive: true },
+      };
+      if (date && typeof date === 'string' && date.trim()) {
+        where.date = date.trim();
+      } else if (month && typeof month === 'string' && month.trim()) {
+        where.date = { startsWith: month.trim() };
+      }
+      if (techId && typeof techId === 'string' && techId !== 'ALL') {
+        where.technicianId = techId.trim();
+      }
+
+      const [dbLogs, activeTechnicians] = await Promise.all([
+        prisma.attendanceLog.findMany({
+          where,
+          orderBy: { checkIn: 'desc' },
+        }),
+        prisma.user.findMany({
+          where: { role: Role.TECHNICIAN, isActive: true },
+          select: { id: true, fullName: true, phone: true, shiftName: true, buildingBlock: true, isOnDuty: true },
+        }),
+      ]);
+
+      let logs = dbLogs.map(unpackAttendanceLog);
+
+      if (buildingBlock && typeof buildingBlock === 'string' && buildingBlock !== 'ALL') {
+        logs = logs.filter((l) => (l.buildingBlock || 'Tòa S1').toUpperCase() === buildingBlock.trim().toUpperCase());
+      }
+
+      // Làm giàu thông tin đi sớm/trễ, về sớm/muộn, trạng thái GPS và giờ công hợp lệ
+      let enrichedLogs = logs.map((log) => {
+        const timing = enrichAttendanceShiftTiming(log);
+        return {
+          ...log,
+          ...timing,
+          checkInMapUrl: log.checkInGps
+            ? `https://www.google.com/maps?q=${log.checkInGps.latitude},${log.checkInGps.longitude}`
+            : null,
+          checkOutMapUrl: log.checkOutGps
+            ? `https://www.google.com/maps?q=${log.checkOutGps.latitude},${log.checkOutGps.longitude}`
+            : null,
+        };
+      });
+
+      // Tính toán 6 chỉ số KPI tổng quan phía trên (trước khi lọc status để tổng quan rõ ràng, hoặc trên tập dữ liệu hiện tại)
+      const currentlyOnDutyCount = enrichedLogs.filter((l) => !l.checkOut).length;
+      const completedShiftCount = enrichedLogs.filter((l) => Boolean(l.checkOut)).length;
+      const lateCount = enrichedLogs.filter(
+        (l) => l.punctualityStatus === 'LATE' || l.punctualityStatus === 'LATE_AND_EARLY' || (l.lateArrivalMinutes || 0) > 0
+      ).length;
+      const earlyLeaveCount = enrichedLogs.filter(
+        (l) => l.punctualityStatus === 'EARLY_LEAVE' || l.punctualityStatus === 'LATE_AND_EARLY' || (l.earlyLeaveMinutes || 0) > 0
+      ).length;
+      const pendingReviewCount = enrichedLogs.filter(
+        (l) => l.verificationStatus === 'PENDING_REVIEW' || l.verificationStatus === 'NEEDS_EXPLANATION'
+      ).length;
+      const verifiedCount = enrichedLogs.filter(
+        (l) => l.verificationStatus === 'VERIFIED' || l.verificationStatus === 'APPROVED'
+      ).length;
+
+      // Xác định KTV chưa check-in hoặc nghỉ theo lịch trong ngày đang chọn (hoặc hôm nay)
+      const targetDayForRoster =
+        date && typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
+          ? date.trim()
+          : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' });
+
+      const checkedInTechIdsOnTargetDay = new Set(
+        enrichedLogs.filter((l) => l.date === targetDayForRoster).map((l) => l.techId)
+      );
+
+      let notCheckedInCount = 0;
+      const technicianRosterStatus: Array<{
+        techId: string;
+        techName: string;
+        techPhone: string | null;
+        buildingBlock: string;
+        date: string;
+        shiftScheduled: string;
+        rosterStatus: 'ON_DUTY' | 'COMPLETED' | 'NOT_STARTED' | 'ABSENT' | 'ON_LEAVE';
+        rosterStatusLabel: string;
+      }> = [];
+
+      const nowVnMinutes = getVietnamMinutesOfDay(new Date());
+
+      for (const tech of activeTechnicians) {
+        if (techId && techId !== 'ALL' && tech.id !== techId.trim()) continue;
+        if (
+          buildingBlock &&
+          buildingBlock !== 'ALL' &&
+          (tech.buildingBlock || 'Tòa S1').toUpperCase() !== buildingBlock.trim().toUpperCase()
+        ) {
+          continue;
+        }
+
+        const techDayLog = enrichedLogs.find((l) => l.techId === tech.id && l.date === targetDayForRoster);
+        const shiftStr = tech.shiftName || '07:00 - 15:00';
+        if (techDayLog) {
+          const rStatus = techDayLog.checkOut ? 'COMPLETED' : 'ON_DUTY';
+          technicianRosterStatus.push({
+            techId: tech.id,
+            techName: tech.fullName,
+            techPhone: tech.phone,
+            buildingBlock: tech.buildingBlock || 'Tòa S1',
+            date: targetDayForRoster,
+            shiftScheduled: techDayLog.shiftScheduled || shiftStr,
+            rosterStatus: rStatus,
+            rosterStatusLabel: rStatus === 'ON_DUTY' ? 'Đang trực' : 'Đã kết thúc',
+          });
+        } else {
+          const onLeave = await isTechOnApprovedLeaveDb(tech.id, targetDayForRoster);
+          if (onLeave) {
+            technicianRosterStatus.push({
+              techId: tech.id,
+              techName: tech.fullName,
+              techPhone: tech.phone,
+              buildingBlock: tech.buildingBlock || 'Tòa S1',
+              date: targetDayForRoster,
+              shiftScheduled: shiftStr,
+              rosterStatus: 'ON_LEAVE',
+              rosterStatusLabel: 'Nghỉ theo lịch',
+            });
+          } else {
+            notCheckedInCount += 1;
+            const shiftEndMin = timeToMinutes(shiftStr.split('-')[1]?.trim() || '15:00');
+            const isPastShift = shiftEndMin > 0 && nowVnMinutes > shiftEndMin;
+            technicianRosterStatus.push({
+              techId: tech.id,
+              techName: tech.fullName,
+              techPhone: tech.phone,
+              buildingBlock: tech.buildingBlock || 'Tòa S1',
+              date: targetDayForRoster,
+              shiftScheduled: shiftStr,
+              rosterStatus: isPastShift ? 'ABSENT' : 'NOT_STARTED',
+              rosterStatusLabel: isPastShift ? 'Vắng mặt theo lịch' : 'Chưa bắt đầu',
+            });
+          }
+        }
+      }
+
+      // Áp dụng bộ lọc trạng thái cho danh sách hiển thị
+      if (status && typeof status === 'string' && status !== 'ALL') {
+        const s = status.trim().toUpperCase();
+        if (s === 'VERIFIED') {
+          enrichedLogs = enrichedLogs.filter((l) => l.verificationStatus === 'VERIFIED' || l.verificationStatus === 'APPROVED');
+        } else if (s === 'PENDING_REVIEW') {
+          enrichedLogs = enrichedLogs.filter((l) => l.verificationStatus === 'PENDING_REVIEW' || l.verificationStatus === 'NEEDS_EXPLANATION');
+        } else if (s === 'ON_DUTY') {
+          enrichedLogs = enrichedLogs.filter((l) => !l.checkOut);
+        } else if (s === 'COMPLETED') {
+          enrichedLogs = enrichedLogs.filter((l) => Boolean(l.checkOut));
+        } else if (s === 'LATE') {
+          enrichedLogs = enrichedLogs.filter(
+            (l) => l.punctualityStatus === 'LATE' || l.punctualityStatus === 'LATE_AND_EARLY' || (l.lateArrivalMinutes || 0) > 0
+          );
+        } else if (s === 'EARLY_LEAVE') {
+          enrichedLogs = enrichedLogs.filter(
+            (l) => l.punctualityStatus === 'EARLY_LEAVE' || l.punctualityStatus === 'LATE_AND_EARLY' || (l.earlyLeaveMinutes || 0) > 0
+          );
+        } else if (s === 'REJECTED') {
+          enrichedLogs = enrichedLogs.filter((l) => l.verificationStatus === 'REJECTED');
+        } else if (s === 'EXCEPTION') {
+          enrichedLogs = enrichedLogs.filter((l) => Boolean(l.anomalyNotes) || !l.gpsValid);
+        }
+      }
+
+      const anomalies: string[] = [];
+      if (currentlyOnDutyCount > 0) {
+        anomalies.push(`Có ${currentlyOnDutyCount} kỹ thuật viên đang trực (chưa check-out).`);
+      }
+      if (pendingReviewCount > 0) {
+        anomalies.push(`Có ${pendingReviewCount} ca chấm công có ngoại lệ đang chờ BMB xem xét.`);
+      }
+
+      const totalBillableHours = Math.round(enrichedLogs.reduce((sum, l) => sum + (l.validWorkHours || 0), 0) * 100) / 100;
+      const totalDisputedHours = Math.round(enrichedLogs.reduce((sum, l) => sum + (l.disputedHours || 0), 0) * 100) / 100;
+
+      const cfg = await getPayrollConfig();
+
+      res.status(200).json({
+        success: true,
+        totalLogs: enrichedLogs.length,
+        currentlyOnDutyCount,
+        completedShiftCount,
+        verifiedCount,
+        pendingReviewCount,
+        lateCount,
+        earlyLeaveCount,
+        notCheckedInCount,
+        totalBillableHours,
+        totalDisputedHours,
+        anomalies,
+        buildingLocation: cfg.buildingLocation,
+        attendanceLogs: enrichedLogs,
+        technicianRosterStatus,
+      });
+    } catch (error) {
+      console.error('Lỗi khi lấy dữ liệu chấm công BMB:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi lấy dữ liệu chấm công.' });
+    }
+  }
+);
+
+// PATCH /api/payroll/admin/attendance/:id/review - BMB duyệt ngoại lệ / điều chỉnh chấm công KTV
+router.patch(
+  '/admin/attendance/:id/review',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const attendanceId = getParamAsString(req.params.id);
+      const { action, reviewNote, adjustedHours } = req.body || {};
+
+      if (!['APPROVE', 'REJECT', 'REQUEST_EXPLANATION'].includes(action)) {
+        res.status(400).json({
+          success: false,
+          message: 'Hành động duyệt không hợp lệ. Vui lòng chọn: APPROVE, REJECT, hoặc REQUEST_EXPLANATION.',
+        });
+        return;
+      }
+
+      if (typeof reviewNote !== 'string' || !reviewNote.trim()) {
+        res.status(400).json({
+          success: false,
+          message: 'Bắt buộc nhập lý do hoặc phản hồi của BMB để lưu vết audit log.',
+        });
+        return;
+      }
+
+      const dbRecord = await prisma.attendanceLog.findUnique({
+        where: { id: attendanceId },
+      });
+      if (!dbRecord) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy ca chấm công này.' });
+        return;
+      }
+
+      const record = unpackAttendanceLog(dbRecord);
+      const shiftMonth = record.date.slice(0, 7);
+      const isLocked = Boolean(await prisma.monthlyPayrollLock.findUnique({ where: { month: shiftMonth } }));
+
+      if (isLocked) {
+        res.status(403).json({
+          success: false,
+          message: `Kỳ lương tháng ${shiftMonth} đã được khóa chính thức. Không thể sửa đổi hoặc phê duyệt ca này.`,
+        });
+        return;
+      }
+
+      const nowIso = new Date().toISOString();
+      const bmbName = req.user?.fullName || 'BMB Admin';
+      const bmbId = req.user?.userId || 'bmb-id';
+
+      if (!record.auditLogs) record.auditLogs = [];
+
+      let finalBillable = record.workHours || 0;
+      if (action === 'APPROVE') {
+        record.verificationStatus = 'APPROVED';
+        let parsedAdjusted: number | null = null;
+        if (adjustedHours !== undefined && adjustedHours !== null && String(adjustedHours).trim() !== '') {
+          const num = typeof adjustedHours === 'number' ? adjustedHours : parseFloat(String(adjustedHours).replace(',', '.'));
+          if (!isNaN(num) && num >= 0 && num <= 24) {
+            parsedAdjusted = Math.round(num * 100) / 100;
+          }
+        }
+        finalBillable = parsedAdjusted !== null ? parsedAdjusted : (record.workHours || 0);
+        record.billableHours = finalBillable;
+        record.disputedHours = 0;
+        record.reviewNote = reviewNote.trim();
+        record.reviewedBy = bmbName;
+        record.reviewedAt = nowIso;
+        record.auditLogs.push({
+          action: 'BMB_APPROVE',
+          performedById: bmbId,
+          performedByName: bmbName,
+          performedAt: nowIso,
+          note: reviewNote.trim(),
+          adjustedHours: finalBillable,
+        });
+      } else if (action === 'REJECT') {
+        record.verificationStatus = 'REJECTED';
+        record.billableHours = 0;
+        record.disputedHours = record.workHours || 0;
+        record.reviewNote = reviewNote.trim();
+        record.reviewedBy = bmbName;
+        record.reviewedAt = nowIso;
+        record.auditLogs.push({
+          action: 'BMB_REJECT',
+          performedById: bmbId,
+          performedByName: bmbName,
+          performedAt: nowIso,
+          note: reviewNote.trim(),
+          adjustedHours: 0,
+        });
+      } else if (action === 'REQUEST_EXPLANATION') {
+        record.verificationStatus = 'NEEDS_EXPLANATION';
+        record.reviewNote = reviewNote.trim();
+        record.reviewedBy = bmbName;
+        record.reviewedAt = nowIso;
+        record.auditLogs.push({
+          action: 'REQUEST_EXPLANATION',
+          performedById: bmbId,
+          performedByName: bmbName,
+          performedAt: nowIso,
+          note: reviewNote.trim(),
+        });
+      }
+
+      const updatedSerialized = packAttendanceMetadata(record, record.anomalyNotes);
+
+      const updated = await prisma.attendanceLog.update({
+        where: { id: dbRecord.id },
+        data: {
+          workHours: action === 'APPROVE' ? finalBillable : dbRecord.workHours,
+          anomalyNotes: updatedSerialized,
+        },
+      });
+
+      console.log(`[AUDIT_LOG] BMB (${bmbName}) đã ${action} ca chấm công ${record.id} của KTV ${record.techName}. Ghi chú: ${reviewNote.trim()}`);
+
+      res.status(200).json({
+        success: true,
+        message:
+          action === 'APPROVE'
+            ? `Đã phê duyệt chấp thuận ca chấm công (${record.billableHours}h được tính lương).`
+            : action === 'REJECT'
+            ? 'Đã từ chối ca chấm công này.'
+            : 'Đã gửi yêu cầu giải trình đến Kỹ thuật viên.',
+        attendance: unpackAttendanceLog(updated),
+      });
+    } catch (error) {
+      console.error('Lỗi khi BMB duyệt chấm công:', error);
+      res.status(500).json({ success: false, message: 'Lỗi máy chủ khi duyệt chấm công.' });
+    }
+  }
+);
+
+// GET /api/payroll/admin/overtime - BMB xem danh sách tăng ca
+router.get(
+  '/admin/overtime',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (_req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const ots = await prisma.overtimeRequest.findMany({
+        where: { technician: { isActive: true } },
+        include: { technician: { select: { fullName: true } } },
+        orderBy: { createdAt: 'desc' },
+      });
+      res.status(200).json({
+        success: true,
+        overtimeRequests: ots.map(formatOvertime),
+      });
+    } catch (error) {
+      console.error('Lỗi khi lấy danh sách tăng ca:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi lấy danh sách tăng ca.' });
+    }
+  }
+);
+
+// PATCH /api/payroll/admin/overtime/:id - BMB duyệt / từ chối / điều chỉnh tăng ca
+router.patch(
+  '/admin/overtime/:id',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const otId = getParamAsString(req.params.id);
+      const { status, approvedHours, reviewNote } = req.body || {};
+
+      if (!['APPROVED', 'REJECTED'].includes(status)) {
+        res.status(400).json({ success: false, message: 'Trạng thái duyệt phải là APPROVED hoặc REJECTED.' });
+        return;
+      }
+
+      const target = await prisma.overtimeRequest.findUnique({
+        where: { id: otId },
+      });
+      if (!target) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy yêu cầu tăng ca.' });
+        return;
+      }
+
+      const reqH = Number(target.requestedHours);
+      let appH = reqH;
+
+      if (status === 'APPROVED') {
+        if (approvedHours !== undefined) {
+          const numApp = Number(approvedHours);
+          if (isNaN(numApp) || numApp <= 0 || numApp > reqH) {
+            res.status(400).json({
+              success: false,
+              message: `Số giờ duyệt (${approvedHours}h) không hợp lệ! Phải > 0 và không được vượt quá số giờ KTV đã đăng ký (${reqH}h).`,
+            });
+            return;
+          }
+          appH = Math.round(numApp * 100) / 100;
+        }
+      } else if (status === 'REJECTED') {
+        if (!reviewNote || typeof reviewNote !== 'string' || reviewNote.trim().length < 5) {
+          res.status(400).json({
+            success: false,
+            message: 'Bắt buộc nhập lý do từ chối yêu cầu tăng ca (tối thiểu 5 ký tự) để phục vụ kiểm toán và đối soát.',
+          });
+          return;
+        }
+        appH = 0;
+      }
+
+      const reviewerName = req.user?.fullName || 'BMB Admin';
+
+      const updated = await prisma.overtimeRequest.update({
+        where: { id: otId },
+        data: {
+          status,
+          approvedHours: appH,
+          reviewNote: typeof reviewNote === 'string' ? reviewNote.trim() : null,
+          reviewedById: req.user!.userId,
+          reviewedByName: reviewerName,
+          reviewedAt: new Date(),
+        },
+      });
+
+      console.log(`[AUDIT_LOG] BMB (${reviewerName} - ID: ${req.user?.userId}) đã ${status} yêu cầu tăng ca ${updated.id} của KTV ${updated.technicianName}. Giờ duyệt: ${appH}h.`);
+
+      res.status(200).json({
+        success: true,
+        message: status === 'APPROVED'
+          ? `Đã phê duyệt yêu cầu tăng ca (${appH} giờ).`
+          : 'Đã từ chối yêu cầu tăng ca.',
+        overtime: formatOvertime(updated),
+      });
+    } catch (error) {
+      console.error('Lỗi khi duyệt tăng ca:', error);
+      res.status(500).json({ success: false, message: 'Không thể duyệt tăng ca.' });
+    }
+  }
+);
+
+// GET /api/payroll/admin/summary - BMB xem bảng lương tổng hợp & thống kê hiệu suất 4 nhóm theo tháng
+router.get(
+  '/admin/summary',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const targetMonth = typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month)
+        ? req.query.month
+        : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).slice(0, 7);
+
+      const technicians = await prisma.user.findMany({
+        where: { role: Role.TECHNICIAN, isActive: true },
+        select: { id: true, fullName: true, phone: true, specialtyLabel: true, shiftName: true, buildingBlock: true },
+      });
+
+      const cfg = await getPayrollConfig();
+      const { isLocked, lockRecord, lockDeadlineIso } = await checkAndEnsureMonthLockStatus(targetMonth);
+
+      const dbAllMonthLogs = await prisma.attendanceLog.findMany({
+        where: { date: { startsWith: targetMonth } },
+        orderBy: { checkIn: 'desc' },
+      });
+      const allMonthLogs = dbAllMonthLogs.map(unpackAttendanceLog);
+
+      const dbAllMonthOts = await prisma.overtimeRequest.findMany({
+        where: { status: 'APPROVED', date: { startsWith: targetMonth } },
+      });
+      const allMonthOts = dbAllMonthOts.map(formatOvertime);
+
+      const bonusesMap = await getPayrollBonusesMap();
+      const adjustmentsMap = await getPayrollAdjustmentsMap();
+
+      const payrollList = await Promise.all(
+        technicians.map(async (tech) => {
+          const monthLogs = allMonthLogs.filter((a) => a.techId === tech.id);
+          const approvedOts = allMonthOts.filter((o) => o.techId === tech.id);
+
+          const bonusRecord = bonusesMap[`${targetMonth}__${tech.id}`] || null;
+          const techAdjustments = adjustmentsMap[`${targetMonth}__${tech.id}`] || [];
+
+          const perfAndPay = await computeTechnicianMonthlyPerformance(
+            tech.id,
+            targetMonth,
+            monthLogs,
+            bonusRecord,
+            approvedOts,
+            techAdjustments
+          );
+
+          return {
+            techId: tech.id,
+            fullName: tech.fullName,
+            phone: tech.phone,
+            specialtyLabel: tech.specialtyLabel || 'Đa năng',
+            shiftName: tech.shiftName || '07:00 - 15:00',
+            buildingBlock: tech.buildingBlock || 'Tòa S1',
+            baseSalary: perfAndPay.baseSalaryFixed,
+            standardMonthlyHours: perfAndPay.standardMonthlyHoursFixed,
+            hourlyRate: perfAndPay.hourlyRateFixed,
+            otHourlyRate: perfAndPay.otHourlyRateFixed,
+            otMultiplier: perfAndPay.otMultiplierFixed,
+            validWorkHours: perfAndPay.validWorkHours,
+            regularHours: perfAndPay.validRegularHours,
+            regularPay: perfAndPay.regularSalary,
+            hourlySalary: perfAndPay.regularSalary,
+            otHours: perfAndPay.validOtHours,
+            otPay: perfAndPay.otSalary,
+            validOtHours: perfAndPay.validOtHours,
+            bmbBonus: perfAndPay.bmbBonus,
+            bmbBonusNote: perfAndPay.bmbBonusNote,
+            bmbBonusUpdatedBy: perfAndPay.bmbBonusUpdatedBy,
+            bmbBonusUpdatedAt: perfAndPay.bmbBonusUpdatedAt,
+            bmbBonusHistory: perfAndPay.bmbBonusHistory,
+            adjustments: techAdjustments,
+            netAdjustmentAmount: perfAndPay.netAdjustmentAmount,
+            nightHours: 0,
+            nightPay: 0,
+            allowance: 0,
+            disputedHours: perfAndPay.disputedHours,
+            disputedPayEstimated: perfAndPay.disputedPayEstimated,
+            deductions: 0,
+            totalSalary: perfAndPay.totalSalary,
+            totalShiftsCount: monthLogs.length,
+            verifiedShiftsCount: perfAndPay.performance.workHoursGroup.verifiedShiftsCount,
+            disputedShiftsCount: perfAndPay.performance.workHoursGroup.disputedShiftsCount,
+            unclosedShiftsCount: perfAndPay.unclosedShiftsCount,
+            performance: perfAndPay.performance,
+            attendanceLogs: monthLogs.map((l) => ({
+              id: l.id,
+              date: l.date,
+              shiftScheduled: l.shiftScheduled,
+              checkIn: l.checkIn,
+              checkOut: l.checkOut,
+              workHours: l.workHours,
+              billableHours: l.billableHours,
+              punctualityStatus: l.punctualityStatus,
+              lateMinutes: l.lateMinutes,
+              earlyMinutes: l.earlyMinutes,
+              verificationStatus: l.verificationStatus,
+            })),
+            formulaDetail: perfAndPay.formulaDetail,
+          };
+        })
+      );
+
+      const totalRegularPayout = payrollList.reduce((sum, p) => sum + p.regularPay, 0);
+      const totalOtPayout = payrollList.reduce((sum, p) => sum + p.otPay, 0);
+      const totalBonusPayout = payrollList.reduce((sum, p) => sum + p.bmbBonus, 0);
+      const totalAdjustmentPayout = payrollList.reduce((sum, p) => sum + p.netAdjustmentAmount, 0);
+      const totalPayout = payrollList.reduce((sum, p) => sum + p.totalSalary, 0);
+      const allReconciles = await getReconcileRequests();
+      const monthReconciles = allReconciles.filter((r) => r.month === targetMonth);
+
+      res.status(200).json({
+        success: true,
+        month: targetMonth,
+        isLocked,
+        lockRecord,
+        lockDeadlineIso,
+        baseSalaryFixed: FIXED_MONTHLY_BASE_SALARY,
+        standardMonthlyHoursFixed: FIXED_STANDARD_MONTHLY_HOURS,
+        hourlyRateFixed: Math.round(FIXED_HOURLY_RATE * 100) / 100,
+        otHourlyRateFixed: Math.round(FIXED_OT_HOURLY_RATE * 100) / 100,
+        otMultiplierFixed: FIXED_OT_MULTIPLIER,
+        config: {
+          ...cfg,
+          baseSalaryDefault: FIXED_MONTHLY_BASE_SALARY,
+          standardMonthlyHours: FIXED_STANDARD_MONTHLY_HOURS,
+          hourlyRateDefault: Math.round(FIXED_HOURLY_RATE),
+        },
+        totalRegularPayout,
+        totalOtPayout,
+        totalBonusPayout,
+        totalAdjustmentPayout,
+        totalPayout,
+        payrolls: payrollList,
+        reconcileRequests: monthReconciles,
+      });
+    } catch (error) {
+      console.error('Lỗi khi tính bảng lương BMB:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi tính bảng lương.' });
+    }
+  }
+);
+
+// PATCH /api/payroll/admin/bonus - BMB nhập và lưu tiền thưởng thủ công cho từng KTV theo tháng
+router.patch(
+  '/admin/bonus',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const { techId, month, bonusAmount, note } = req.body || {};
+
+      if (!techId || typeof techId !== 'string' || !techId.trim()) {
+        res.status(400).json({ success: false, message: 'Thiếu mã kỹ thuật viên (techId).' });
+        return;
+      }
+
+      const targetMonth =
+        typeof month === 'string' && /^\d{4}-\d{2}$/.test(month.trim())
+          ? month.trim()
+          : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).slice(0, 7);
+
+      const parsedBonus = Number(bonusAmount);
+      if (bonusAmount === undefined || bonusAmount === null || bonusAmount === '' || isNaN(parsedBonus) || !isFinite(parsedBonus)) {
+        res.status(400).json({
+          success: false,
+          message: 'Tiền thưởng không hợp lệ. Vui lòng nhập số tiền hợp lệ (>= 0 VNĐ).',
+        });
+        return;
+      }
+      if (parsedBonus < 0) {
+        res.status(400).json({
+          success: false,
+          message: 'Tiền thưởng không được là số âm.',
+        });
+        return;
+      }
+      if (parsedBonus > 100_000_000) {
+        res.status(400).json({
+          success: false,
+          message: 'Tiền thưởng vượt quá hạn mức cho phép trong tháng (tối đa 100.000.000 VNĐ).',
+        });
+        return;
+      }
+
+      const { isLocked } = await checkAndEnsureMonthLockStatus(targetMonth);
+      if (isLocked) {
+        res.status(403).json({
+          success: false,
+          message: `Bảng lương tháng ${targetMonth} đã được khóa sổ. Để thêm hoặc sửa tiền thưởng cho kỳ đã khóa, vui lòng sử dụng tính năng Điều chỉnh lương đã khóa (Adjustment).`,
+        });
+        return;
+      }
+
+      const tech = await prisma.user.findFirst({
+        where: { id: techId.trim(), role: Role.TECHNICIAN },
+        select: { id: true, fullName: true },
+      });
+      if (!tech) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy kỹ thuật viên.' });
+        return;
+      }
+
+      const cleanBonus = Math.round(parsedBonus);
+      const cleanNote = typeof note === 'string' && note.trim()
+        ? note.trim()
+        : cleanBonus > 0
+        ? 'Thưởng hiệu suất làm việc trong tháng do BMB xét duyệt'
+        : 'Đặt lại mức thưởng 0 VNĐ';
+
+      const nowIso = new Date().toISOString();
+      const bmbId = req.user?.userId || 'bmb-admin';
+      const bmbName = req.user?.fullName || 'Ban Quản Lý (BMB)';
+
+      const bonusesMap = await getPayrollBonusesMap();
+      const existing = bonusesMap[`${targetMonth}__${tech.id}`];
+      const history: PayrollBonusHistoryItem[] = Array.isArray(existing?.history) ? [...existing.history] : [];
+      history.unshift({
+        bonusAmount: cleanBonus,
+        note: cleanNote,
+        updatedById: bmbId,
+        updatedByName: bmbName,
+        updatedAt: nowIso,
+      });
+
+      const updatedRecord: PayrollBonusRecord = {
+        techId: tech.id,
+        month: targetMonth,
+        bonusAmount: cleanBonus,
+        note: cleanNote,
+        updatedById: bmbId,
+        updatedByName: bmbName,
+        updatedAt: nowIso,
+        history: history.slice(0, 25),
+      };
+
+      await savePayrollBonusRecord(updatedRecord);
+
+      console.log(
+        `[AUDIT_BONUS] BMB (${bmbName}) đã cập nhật tiền thưởng tháng ${targetMonth} cho KTV ${tech.fullName}: ${cleanBonus.toLocaleString('vi-VN')} VNĐ. Ghi chú: ${cleanNote}`
+      );
+
+      // Gửi thông báo cho Kỹ thuật viên
+      try {
+        await prisma.notification.create({
+          data: {
+            userId: tech.id,
+            type: NotificationType.STATUS_UPDATED,
+            title: 'Khen thưởng hiệu suất làm việc',
+            message: `Ban Quản Lý đã xét duyệt tiền thưởng tháng ${targetMonth}: +${cleanBonus.toLocaleString('vi-VN')} VNĐ. Ghi chú: ${cleanNote}`,
+          },
+        });
+      } catch {}
+
+      res.status(200).json({
+        success: true,
+        message: `Đã lưu tiền thưởng ${cleanBonus.toLocaleString('vi-VN')} VNĐ cho KTV ${tech.fullName} (Tháng ${targetMonth}).`,
+        bonusRecord: updatedRecord,
+      });
+    } catch (error) {
+      console.error('Lỗi khi lưu tiền thưởng KTV:', error);
+      res.status(500).json({ success: false, message: 'Lỗi máy chủ khi lưu tiền thưởng.' });
+    }
+  }
+);
+
+// POST /api/payroll/admin/adjust-locked - BMB điều chỉnh lương cho kỳ đã khóa kèm lý do bắt buộc & lưu vết audit log
+router.post(
+  '/admin/adjust-locked',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const { techId, month, adjustmentType, deltaValue, reason } = req.body || {};
+
+      if (!techId || typeof techId !== 'string' || !techId.trim()) {
+        res.status(400).json({ success: false, message: 'Thiếu mã kỹ thuật viên (techId).' });
+        return;
+      }
+
+      const targetMonth =
+        typeof month === 'string' && /^\d{4}-\d{2}$/.test(month.trim())
+          ? month.trim()
+          : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).slice(0, 7);
+
+      const { isLocked } = await checkAndEnsureMonthLockStatus(targetMonth);
+      if (!isLocked) {
+        res.status(400).json({
+          success: false,
+          message: `Kỳ lương tháng ${targetMonth} hiện vẫn đang mở. Bạn có thể sử dụng chức năng Xét thưởng hoặc Duyệt chấm công trực tiếp thay vì điều chỉnh hồi tố.`,
+        });
+        return;
+      }
+
+      const validTypes = ['REGULAR_HOURS', 'OVERTIME_HOURS', 'BONUS', 'CORRECTION'];
+      if (!validTypes.includes(adjustmentType)) {
+        res.status(400).json({
+          success: false,
+          message: 'Loại điều chỉnh không hợp lệ. Vui lòng chọn: REGULAR_HOURS, OVERTIME_HOURS, BONUS, hoặc CORRECTION.',
+        });
+        return;
+      }
+
+      const numVal = Number(deltaValue);
+      if (deltaValue === undefined || deltaValue === null || isNaN(numVal) || !isFinite(numVal)) {
+        res.status(400).json({ success: false, message: 'Giá trị điều chỉnh không hợp lệ.' });
+        return;
+      }
+
+      if (typeof reason !== 'string' || reason.trim().length < 5) {
+        res.status(400).json({
+          success: false,
+          message: 'Bắt buộc nhập lý do điều chỉnh lương (tối thiểu 5 ký tự) để lưu vết kiểm toán và đối soát.',
+        });
+        return;
+      }
+
+      const tech = await prisma.user.findFirst({
+        where: { id: techId.trim(), role: Role.TECHNICIAN },
+        select: { id: true, fullName: true },
+      });
+      if (!tech) {
+        res.status(404).json({ success: false, message: 'Không tìm thấy kỹ thuật viên.' });
+        return;
+      }
+
+      let deltaAmount = 0;
+      let typeLabel = '';
+      if (adjustmentType === 'REGULAR_HOURS') {
+        typeLabel = 'Giờ công thường';
+        deltaAmount = Math.round(numVal * (FIXED_MONTHLY_BASE_SALARY / FIXED_STANDARD_MONTHLY_HOURS));
+      } else if (adjustmentType === 'OVERTIME_HOURS') {
+        typeLabel = 'Giờ tăng ca (150%)';
+        deltaAmount = Math.round(numVal * ((FIXED_MONTHLY_BASE_SALARY * FIXED_OT_MULTIPLIER) / FIXED_STANDARD_MONTHLY_HOURS));
+      } else if (adjustmentType === 'BONUS') {
+        typeLabel = 'Tiền thưởng bổ sung';
+        deltaAmount = Math.round(numVal);
+      } else {
+        typeLabel = 'Điều chỉnh sai lệch';
+        deltaAmount = Math.round(numVal);
+      }
+
+      const bmbId = req.user?.userId || 'bmb-admin';
+      const bmbName = req.user?.fullName || 'Ban Quản Lý (BMB)';
+      const nowIso = new Date().toISOString();
+
+      const adjustmentItem: PayrollAdjustmentItem = {
+        id: `adj-${Date.now()}`,
+        month: targetMonth,
+        techId: tech.id,
+        techName: tech.fullName,
+        adjustmentType,
+        adjustmentTypeLabel: typeLabel,
+        deltaValue: numVal,
+        deltaAmount,
+        reason: reason.trim(),
+        adjustedById: bmbId,
+        adjustedByName: bmbName,
+        adjustedAt: nowIso,
+      };
+
+      await savePayrollAdjustment(adjustmentItem);
+
+      console.log(
+        `[AUDIT_ADJUSTMENT] BMB (${bmbName}) đã ĐIỀU CHỈNH LƯƠNG tháng ${targetMonth} cho KTV ${tech.fullName}: ${typeLabel} (${numVal}) -> Chênh lệch: ${deltaAmount.toLocaleString('vi-VN')} VNĐ. Lý do: ${reason.trim()}`
+      );
+
+      // Gửi thông báo cho Kỹ thuật viên
+      try {
+        await prisma.notification.create({
+          data: {
+            userId: tech.id,
+            type: NotificationType.STATUS_UPDATED,
+            title: `Điều chỉnh bảng lương tháng ${targetMonth}`,
+            message: `Ban Quản Lý đã ghi nhận khoản điều chỉnh ${typeLabel}: ${deltaAmount >= 0 ? '+' : ''}${deltaAmount.toLocaleString('vi-VN')} VNĐ. Lý do: ${reason.trim()}`,
+          },
+        });
+      } catch {}
+
+      res.status(200).json({
+        success: true,
+        message: `Đã lưu điều chỉnh ${typeLabel} (${deltaAmount >= 0 ? '+' : ''}${deltaAmount.toLocaleString('vi-VN')} VNĐ) cho KTV ${tech.fullName}.`,
+        adjustment: adjustmentItem,
+      });
+    } catch (error) {
+      console.error('Lỗi khi điều chỉnh lương:', error);
+      res.status(500).json({ success: false, message: 'Lỗi máy chủ khi điều chỉnh lương.' });
+    }
+  }
+);
+
+// POST /api/payroll/admin/lock-month - BMB khóa bảng lương tháng (Audit log)
+router.post(
+  '/admin/lock-month',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const { month } = req.body || {};
+      const targetMonth = typeof month === 'string' && month ? month : new Date().toLocaleDateString('sv-SE', { timeZone: 'Asia/Ho_Chi_Minh' }).slice(0, 7);
+
+      const existing = await prisma.monthlyPayrollLock.findUnique({
+        where: { month: targetMonth },
+      });
+      if (existing) {
+        res.status(409).json({ success: false, message: `Bảng lương tháng ${targetMonth} đã được khóa trước đó!` });
+        return;
+      }
+
+      // Kiểm tra ranh giới thời gian: Kỳ lương chỉ được khóa sổ sau khi hết ngày cuối tháng (00:00:00 ngày 1 tháng sau)
+      if (!isMonthEligibleForLock(targetMonth)) {
+        const deadline = getMonthLockDeadline(targetMonth);
+        res.status(400).json({
+          success: false,
+          message: `Kỳ lương tháng ${targetMonth} hiện đang diễn ra và chỉ có thể khóa sổ sau 00:00:00 ngày ${deadline.toLocaleDateString('vi-VN')} theo giờ Việt Nam.`,
+        });
+        return;
+      }
+
+      const lockRecord = await prisma.monthlyPayrollLock.create({
+        data: {
+          month: targetMonth,
+          totalPayout: BigInt(0),
+          lockedById: req.user!.userId,
+          lockedByName: req.user?.fullName || 'BMB Admin',
+          auditNote: `BMB (${req.user?.fullName}) đã KHÓA BẢNG LƯƠNG tháng ${targetMonth}`,
+        },
+      });
+
+      console.log(`[AUDIT_LOG] BMB (${req.user?.fullName}) đã KHÓA BẢNG LƯƠNG tháng ${targetMonth} lúc ${new Date().toISOString()}`);
+
+      res.status(200).json({
+        success: true,
+        message: `Đã khóa bảng lương tháng ${targetMonth} thành công. Mọi điều chỉnh từ nay được ghi nhận qua mục Điều chỉnh lương đã khóa.`,
+        lockRecord,
+      });
+    } catch (error) {
+      console.error('Lỗi khi khóa bảng lương:', error);
+      res.status(500).json({ success: false, message: 'Lỗi khi khóa bảng lương.' });
+    }
+  }
+);
+
+// PATCH /api/payroll/admin/config - BMB cấu hình mức lương & hệ số tăng ca
+router.patch(
+  '/admin/config',
+  authenticateJWT,
+  authorizeRoles(Role.BMB),
+  async (req: AuthRequest, res: Response): Promise<void> => {
+    try {
+      const { baseSalaryDefault, standardMonthlyHours, otMultiplierNormal, otMultiplierWeekend, standardAllowance } = req.body || {};
+      const cfg = await getPayrollConfig();
+
+      if (typeof baseSalaryDefault === 'number' && baseSalaryDefault > 0) {
+        cfg.baseSalaryDefault = baseSalaryDefault;
+      }
+      if (typeof standardMonthlyHours === 'number' && standardMonthlyHours > 0) {
+        cfg.standardMonthlyHours = standardMonthlyHours;
+      }
+      if (typeof otMultiplierNormal === 'number' && otMultiplierNormal > 0) {
+        cfg.otMultiplierNormal = otMultiplierNormal;
+      }
+      if (typeof otMultiplierWeekend === 'number' && otMultiplierWeekend > 0) {
+        cfg.otMultiplierWeekend = otMultiplierWeekend;
+      }
+      if (typeof standardAllowance === 'number' && standardAllowance >= 0) {
+        cfg.standardAllowance = standardAllowance;
+      }
+
+      await prisma.systemSetting.upsert({
+        where: { key: 'payroll_config' },
+        create: { key: 'payroll_config', value: cfg as any },
+        update: { value: cfg as any },
+      });
+
+      console.log(`[AUDIT] BMB (${req.user?.fullName}) đã cập nhật cấu hình lương:`, cfg);
+
+      res.status(200).json({
+        success: true,
+        message: 'Đã cập nhật cấu hình lương và quy tắc tăng ca thành công.',
+        config: cfg,
+      });
+    } catch (error) {
+      console.error('Lỗi cập nhật cấu hình lương:', error);
+      res.status(500).json({ success: false, message: 'Không thể cập nhật cấu hình lương.' });
+    }
+  }
+);
+
+export default router;

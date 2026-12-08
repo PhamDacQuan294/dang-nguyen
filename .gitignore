@@ -1,0 +1,58 @@
+# ============================================================================
+# RESIFIX (.gitignore) - CAPSTONE PROJECT 1 (C1SE.52)
+# Stack: Node.js/Express + Prisma/PostgreSQL + React Native (Expo)
+# ============================================================================
+
+# 1. THƯ VIỆN CÀI ĐẶT (Dependencies)
+node_modules/
+**/node_modules/
+.pnp.*
+.yarn/
+
+# 2. BIẾN MÔI TRƯỜNG & BẢO MẬT (Tuyệt đối không đẩy lên GitHub)
+.env
+.env.*
+**/.*env*
+!.env.example
+.neon
+*firebase-adminsdk*.json
+google-services.json
+
+# 3. THƯ MỤC BIÊN DỊCH & BUILD (TypeScript, Backend, Web)
+dist/
+build/
+out/
+web-build/
+*.tsbuildinfo
+
+# 4. REACT NATIVE & EXPO (Client Mobile & Web)
+.expo/
+.expo-shared/
+android/.gradle/
+android/app/build/
+ios/
+*.apk
+*.aab
+*.ipa
+
+# 5. NHẬT KÝ LỖI & CACHE (Logs & Cache)
+logs/
+*.log
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm/
+.cache/
+.eslintcache
+coverage/
+
+# 6. CÔNG CỤ AI & TRÌNH SOẠN THẢO (IDE / Editor / AI Agents)
+.vscode/*
+!.vscode/extensions.json
+.idea/
+.DS_Store
+Thumbs.db
+.agents/
+.claude/
+.cursor/
+.devin/
