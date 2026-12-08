@@ -3,6 +3,10 @@ import express, { Request, Response } from 'express';
 import cors from 'cors';
 import { prisma } from './config/database';
 import apiRouter from './routes';
+import { aiWorker } from './services/ai_worker';
+import { slaWorker } from './services/sla_worker';
+import { technicianGuidanceWorker } from './services/technician_guidance_worker';
+import { authorizeCronRequest } from './utils/cron_auth';
 
 const app = express();
 
@@ -30,6 +34,43 @@ app.get('/api/health', async (_req: Request, res: Response): Promise<void> => {
       status: 'UNAVAILABLE',
       message: 'Cơ sở dữ liệu đang kết nối hoặc tạm thời chưa sẵn sàng. Vui lòng thử lại sau giây lát.',
     });
+  }
+});
+
+app.get('/api/cron/ai', async (req, res): Promise<void> => {
+  if (!authorizeCronRequest(req, res)) return;
+
+  try {
+    await aiWorker.reconcileLegacyTickets();
+    await aiWorker.pollPendingTickets(3);
+    res.status(200).json({ ok: true });
+  } catch (error) {
+    console.error('AI cron job failed:', error);
+    res.status(500).json({ error: 'AI cron job failed' });
+  }
+});
+
+app.get('/api/cron/guidance', async (req, res): Promise<void> => {
+  if (!authorizeCronRequest(req, res)) return;
+
+  try {
+    await technicianGuidanceWorker.pollPendingTasks(3);
+    res.status(200).json({ ok: true });
+  } catch (error) {
+    console.error('Technician guidance cron job failed:', error);
+    res.status(500).json({ error: 'Technician guidance cron job failed' });
+  }
+});
+
+app.get('/api/cron/sla', async (req, res): Promise<void> => {
+  if (!authorizeCronRequest(req, res)) return;
+
+  try {
+    await slaWorker.runCheckCycle();
+    res.status(200).json({ ok: true });
+  } catch (error) {
+    console.error('SLA cron job failed:', error);
+    res.status(500).json({ error: 'SLA cron job failed' });
   }
 });
 
